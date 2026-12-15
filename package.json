@@ -1,0 +1,70 @@
+{
+  "name": "ide-customizations",
+  "displayName": "IDE Customizations",
+  "description": "My own editor features for VS Code, Antigravity IDE and Cursor, in one extension.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.107.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "configurationDefaults": {
+      "[markdown]": {
+        "editor.stickyScroll.enabled": false,
+        "editor.padding.top": 8
+      }
+    },
+    "configuration": {
+      "title": "IDE Customizations",
+      "properties": {
+        "ideCustomizations.diffSafeAutoSave.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Save the file or notebook in front after `#files.autoSaveDelay#`, except while an Antigravity inline diff is under review in it. Does nothing unless `#files.autoSave#` is `off`."
+        },
+        "ideCustomizations.markdownEditing.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show Markdown as it reads while you edit it. The symbols behind the formatting appear only in the part the cursor is in."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/markup.test.ts",
+    "build": "npm run check && npm test && node esbuild.mjs",
+    "package": "npm run build && vsce package --no-dependencies --out ide-customizations.vsix",
+    "install:ides": "npm run package && node install.mjs"
+  },
+  "devDependencies": {
+    "@lezer/common": "^1.5.7",
+    "@lezer/markdown": "^1.8.3",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "^1.107.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "jsonc-parser": "^3.3.1",
+    "mathjax-full": "^3.2.2",
+    "shiki": "^4.6.1",
+    "typescript": "^7.0.2"
+  }
+}
