@@ -4,6 +4,7 @@
   "description": "My own editor features for VS Code, Antigravity IDE and Cursor, in one extension.",
   "version": "0.1.0",
   "publisher": "local",
+  "license": "MIT",
   "private": true,
   "engines": {
     "vscode": "^1.107.0"
