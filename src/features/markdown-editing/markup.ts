@@ -32,9 +32,7 @@ export type MarkupKind =
     | 'rule'
     | 'image'
     | 'imageBlock'
-    | 'tableRule'
-    | 'tableGap'
-    | 'tableHeader'
+    | 'tableRow'
     | 'frontmatter'
     | 'hidden';
 
@@ -45,23 +43,20 @@ export interface CodeBlock {
 }
 
 export interface TableCell extends Span {
-    // The width of the text that shows, apart from the formulas.
-    columns: number;
-    formulas: (Span & { tex: string })[];
+    inside: Markup[];
 }
 
-interface Table {
-    // The cells of each column, from top to bottom.
-    columns: TableCell[][];
+interface TableRow extends Span {
+    // The whole lines the row takes in the file. The first row takes two, because the line of dashes belongs to it.
+    lines: string[];
+    // Undefined where the row has nothing between two pipes.
+    cells: (TableCell | undefined)[];
+}
+
+export interface Table extends Span {
     alignments: ('left' | 'center' | 'right')[];
-}
-
-// The stretch between the text of two cells, or in front of the first one, where there is no left cell.
-interface TableGap {
-    table: Table;
-    column: number;
-    left?: TableCell;
-    right: TableCell;
+    isInQuote: boolean;
+    rows: TableRow[];
 }
 
 export interface Markup extends Span {
@@ -77,27 +72,24 @@ export interface Markup extends Span {
     // Where an image is, as the file says it.
     address?: string;
     isRaised?: boolean;
-    // The line of dashes in a table, and the start of every other row, draw the lines of the table for their row.
     table?: Table;
-    rowLine?: 'top' | 'center' | 'bottom';
-    gap?: TableGap;
 }
 
 export function collectMarkup(source: string): Markup[] {
     // The parser finds no table when anything follows the last pipe of the row of dashes, even a space or the first half of a Windows line ending. Moving the space in front of that pipe keeps every position the same.
     const text = source.replaceAll('\r\n', ' \n').replace(/^([ \t>]*[:|-][ \t:|-]*)\|([ \t]+)$/gm, '$1$2|');
     const found: Markup[] = [];
-    let table: { to: number; firstMarkup: number; isDrawn: boolean } | undefined;
+    let table: { inside: Markup[] } | undefined;
     let quoteEnd = 0;
     let heading: { level: number; to: number } | undefined;
 
     const add = (kind: MarkupKind, { from, to }: Span, extra?: Partial<Markup>) => {
         if (from > to) return;
         const markup: Markup = { kind, from, to, ...extra };
-        if (markup.source && table && from < table.to && kind !== 'quoteBar') {
-            if (!table.isDrawn) return;
-            // The cells of a row line up only if all of the row is drawn.
-            markup.source = findLine(text, from);
+        if (table && kind !== 'quoteBar') {
+            table.inside.push(markup);
+            // A row is drawn as one picture, so nothing inside it is replaced on its own.
+            if (markup.source) return;
         }
         found.push(markup);
     };
@@ -122,8 +114,7 @@ export function collectMarkup(source: string): Markup[] {
             }
             switch (name) {
                 case 'Table':
-                    // VS Code wraps a line by the length of its source, and a row that wraps cannot be lined up. A table with a row too long for a window of ordinary width stays as it is written.
-                    table = { to, firstMarkup: found.length, isDrawn: text.slice(from, to).split('\n').every((row) => row.trimEnd().length <= 100) };
+                    table = { inside: [] };
                     return;
                 case 'StrongEmphasis':
                     add('strong', node);
@@ -180,7 +171,10 @@ export function collectMarkup(source: string): Markup[] {
             }
         },
         leave({ name, node }) {
-            if (name === 'Table' && table!.isDrawn) addTable(node, found.slice(table!.firstMarkup));
+            if (name !== 'Table') return;
+            const { inside } = table!;
+            table = undefined;
+            addTable(node, inside);
         },
     });
     return found;
@@ -191,48 +185,26 @@ export function collectMarkup(source: string): Markup[] {
             const [isStart, isEnd] = [mark.trim().startsWith(':'), mark.trim().endsWith(':')];
             return isStart && isEnd ? 'center' : isEnd ? 'right' : 'left';
         });
-        const rows = [...node.getChildren('TableHeader'), ...node.getChildren('TableRow')].map((row) => ({ from: row.from, to: row.to, cells: readCells(row, inside) })).filter(({ cells }) => cells.length > 0);
-        if (rows.length === 0) return;
-        const layout: Table = { columns: alignments.map((_alignment, column) => rows.flatMap(({ cells }) => cells[column] ?? [])), alignments };
-
-        rows[0].cells.forEach((cell) => add('tableHeader', cell));
-        add('tableRule', rule, { source: rule, table: layout, rowLine: 'center' });
-        hide(rule, rule);
-        for (const row of rows) {
+        const rows = [...node.getChildren('TableHeader'), ...node.getChildren('TableRow')].map((row, i): TableRow => {
+            const end = i === 0 ? rule.to : row.to;
+            // The parser sees the first half of a Windows line ending as a space of the row.
+            const to = source[end - 1] === '\r' ? end - 1 : end;
             // Cells past the last column are not part of the table.
-            const cells = row.cells.slice(0, alignments.length);
-            const rowLine = row === rows[0] ? 'top' : 'bottom';
-            cells.forEach((right, column) => {
-                const left = cells[column - 1];
-                add('tableGap', { from: left?.to ?? row.from, to: right.from }, { source: row, gap: { table: layout, column, left, right }, ...(column === 0 && { table: layout, rowLine }) });
-            });
-            hide({ from: cells.at(-1)!.to, to: row.to }, row);
-        }
+            return { from: row.from, to, lines: source.slice(findLine(text, row.from).from, findLine(text, to).to).replaceAll('\r', '').split('\n'), cells: readCells(row, inside).slice(0, alignments.length) };
+        });
+        if (rows.every(({ cells }) => cells.length === 0)) return;
+        const whole: Table = { from: node.from, to: node.to, alignments, isInQuote: node.from < quoteEnd, rows };
+        for (const row of rows) add('tableRow', row, { source: { from: findLine(text, row.from).from, to: findLine(text, row.to).to }, table: whole });
     }
 
-    function readCells(row: SyntaxNode, inside: Markup[]): TableCell[] {
-        const cells: TableCell[] = [];
+    function readCells(row: SyntaxNode, inside: Markup[]): TableRow['cells'] {
+        const cells: TableRow['cells'] = [];
         let isAfterDelimiter = false;
         for (let child = row.firstChild; child; child = child.nextSibling) {
-            const { from, to } = child;
-            if (child.name === 'TableCell') {
-                const isIn = (markup: Markup) => markup.from >= from && markup.to <= to;
-                const formulas = inside.filter((markup) => markup.kind === 'formula' && isIn(markup)).map((markup) => ({ from: markup.from, to: markup.to, tex: markup.tex! }));
-                const unseen = [...formulas, ...inside.filter((markup) => markup.kind === 'hidden' && isIn(markup))];
-                let columns = 2 * inside.filter((markup) => markup.kind === 'image' && isIn(markup)).length;
-                let pos = from;
-                for (const char of text.slice(from, to)) {
-                    const at = pos;
-                    pos += char.length;
-                    // Chinese, Japanese and Korean characters and emoji are two cells wide.
-                    if (!unseen.some((span) => span.from <= at && at < span.to)) columns += /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|\p{Emoji_Presentation}/u.test(char) ? 2 : 1;
-                }
-                cells.push({ from, to, columns, formulas });
-            } else if (isAfterDelimiter) {
-                // The parser leaves out a cell with nothing in it.
-                cells.push({ from, to: from, columns: 0, formulas: [] });
-            }
-            isAfterDelimiter = child.name === 'TableDelimiter';
+            const { name, from, to } = child;
+            if (name === 'TableCell') cells.push({ from, to, inside: inside.filter((markup) => markup.from >= from && markup.to <= to) });
+            else if (isAfterDelimiter) cells.push(undefined);
+            isAfterDelimiter = name === 'TableDelimiter';
         }
         return cells;
     }

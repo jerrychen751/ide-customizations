@@ -10,7 +10,7 @@ My own editor features for VS Code, Antigravity IDE and Cursor, in one extension
     - Headings, bold, italic, links, lists, checkboxes, quotes, formulas and code blocks look the way they read. Symbols such as `**`, `#`, `$` and `` ``` `` show only in the part the cursor is in.
     - Code blocks get the colors of the active theme in every language [Shiki](https://shiki.style) knows.
     - Formulas are drawn by [MathJax](https://www.mathjax.org), which Obsidian uses too. A formula with an error stays as source.
-    - Tables have lines and aligned columns instead of pipes. The row the cursor is in shows its source.
+    - Tables have lines and aligned columns instead of pipes, and long text wraps inside its column. The row the cursor is in shows its source.
     - An image on a line of its own shows as a small picture, and at a readable size when the mouse is over it. An image inside a sentence shows as its description, with the same picture on hover. An image with an `https` address is fetched when its part of the file is drawn.
     - Frontmatter is dimmed, and diffs stay as they are written.
     - Headings do not collect at the top of the editor while scrolling, and the first line has a little room above it. Both are defaults for Markdown files, so they also apply while this feature is off. To change them, set `editor.stickyScroll.enabled` or `editor.padding.top` under `[markdown]` in the user settings.
@@ -24,7 +24,9 @@ An extension can restyle the text of a line, but it cannot change where a line w
 - Every line keeps the same height. Headings go up to twice the text size, which is as large as they can be without touching the lines around them. A tall formula uses the blank lines around it or shrinks to fit.
 - A picture is at most three lines high, and only with a blank line above and below it. Without them it is one line high, and two pictures share the blank line between them.
 - A heading that would not fit in 100 columns gets a smaller size.
-- A table with a row of more than 100 characters keeps its pipes and other symbols, because the row would wrap. In a window narrower than its rows, a shorter table wraps too, and its lines break up.
+- A table row is as tall as the lines its source takes. When the text needs more room than that, the whole table gets smaller letters, down to 80% of the text size. If that is still not enough, its rows show as running text without columns.
+- A table is drawn as a picture, so a link in it opens only from the row's source, after a click on the row.
+- The colors of tables and code come from the theme's own file, so `workbench.colorCustomizations` and `editor.tokenColorCustomizations` do not change them.
 
 ## Building
 

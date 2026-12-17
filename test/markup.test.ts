@@ -8,7 +8,7 @@ function read(text: string, kind: string): string[] {
 
 // What is left on screen while the cursor is somewhere else.
 function hideMarkup(text: string): string {
-    const hidden = collectMarkup(text).filter(({ kind }) => ['hidden', 'formula', 'tableGap'].includes(kind));
+    const hidden = collectMarkup(text).filter(({ kind }) => ['hidden', 'formula'].includes(kind));
     return [...text].filter((_char, i) => !hidden.some(({ from, to }) => from <= i && i < to)).join('');
 }
 
@@ -71,22 +71,21 @@ test('leaves frontmatter as it is written', () => {
     assert.equal(hideMarkup(text), text);
 });
 
-test('hides everything in a table but the text of its cells', () => {
-    assert.equal(hideMarkup('| **a** | `b` |\n| ----- | --- |\n| x \\| y   |   |'), 'ab\n\nx | y');
-    assert.equal(hideMarkup('|\n|-|'), '|\n|-|');
-    const long = `| ${'a'.repeat(130)} |\n| --- |\n| **b** |`;
-    assert.equal(hideMarkup(long), long);
-    const quoted = `> | ${'a'.repeat(130)} |\n> | --- |\n> | b |`;
-    assert.equal(read(quoted, 'quoteBar').length, 3);
-    const row = `| ${'a'.repeat(96)} |`;
-    assert.equal(read(`${row}\r\n| --- |\r\n| b |`, 'tableRule').length, 1);
-    assert.equal(hideMarkup('| a |\n| - |  \n| b |'), 'a\n\nb');
-});
-
-test('measures the cells of a table as they show', () => {
-    const [{ table }] = collectMarkup('a | b\n:-: | --:\n**bold** | $x$ 漢\n | [text](https://example.com)').filter(({ kind }) => kind === 'tableRule');
-    assert.deepEqual(table!.alignments, ['center', 'right']);
-    assert.deepEqual(table!.columns.map((cells) => cells.map(({ columns, formulas }) => [columns, formulas.length])), [[[1, 0], [4, 0], [4, 0]], [[1, 0], [3, 1]]]);
+test('reads a table by row, with the line of dashes in the first one', () => {
+    const readTable = (text: string) => collectMarkup(text).find(({ kind }) => kind === 'tableRow')?.table;
+    const text = '| **a** | `b` |\n| :-: | --: |\n| x \\| y |  | extra |';
+    assert.deepEqual(read(text, 'tableRow'), ['| **a** | `b` |\n| :-: | --: |', '| x \\| y |  | extra |']);
+    const table = readTable(text)!;
+    assert.deepEqual(table.alignments, ['center', 'right']);
+    assert.deepEqual(table.rows.map(({ cells }) => cells.map((cell) => cell && text.slice(cell.from, cell.to))), [['**a**', '`b`'], ['x \\| y', undefined]]);
+    assert.deepEqual(table.rows[0].cells[0]!.inside.map(({ kind }) => kind), ['strong', 'hidden', 'hidden']);
+    assert.equal(readTable('|\n|-|'), undefined);
+    assert.deepEqual(readTable('| a |\r\n| --- |\r\n| b |\r\n')?.rows.map(({ from, to, lines }) => [from, to, lines]), [[0, 14, ['| a |', '| --- |']], [16, 21, ['| b |']]]);
+    assert.equal(readTable('| a |\n| - |  \n| b |')?.rows.length, 2);
+    const quoted = readTable('> | a |\n> | - |\n> | b |')!;
+    assert.equal(quoted.isInQuote, true);
+    assert.deepEqual(collectMarkup('- a\n\n  | b |\n  | - |').find(({ kind }) => kind === 'tableRow')!.source, { from: 5, to: 20 });
+    assert.deepEqual(quoted.rows.map(({ lines }) => lines), [['> | a |', '> | - |'], ['> | b |']]);
 });
 
 test('draws an image only where it has a line to itself', () => {

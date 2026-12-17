@@ -6,6 +6,7 @@ import { createImageLocator } from './images.ts';
 import { registerLinkText } from './links.ts';
 import { collectMarkup, type Markup, type Span } from './markup.ts';
 import { createMarkupTypes, styleFont } from './styles.ts';
+import { createTableRenderer } from './table.ts';
 
 interface DrawnState {
     version: number;
@@ -19,7 +20,7 @@ const MARGIN = 300;
 export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const markupTypes = createMarkupTypes();
     const tokenTypes = new Map<string, vscode.TextEditorDecorationType>();
-    const formulaTypes = new Map<string, vscode.TextEditorDecorationType>();
+    const backgroundTypes = new Map<string, vscode.TextEditorDecorationType>();
     const parsed = new WeakMap<vscode.TextDocument, { version: number; markups: Markup[] }>();
     const drawn = new WeakMap<vscode.TextEditor, DrawnState>();
     let highlighter: CodeHighlighter | undefined;
@@ -37,7 +38,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         return entry.markups;
     };
 
-    const applyDrawing = (editor: vscode.TextEditor, lines: Span, { markup, tokens, blockFormulas }: Drawing) => {
+    const applyDrawing = (editor: vscode.TextEditor, lines: Span, { markup, tokens, backgrounds }: Drawing) => {
         const { version } = editor.document;
         const previous = drawn.get(editor);
         const keys: DrawnState['keys'] = new Map();
@@ -52,7 +53,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             const { color, isItalic, isBold } = JSON.parse(key) as TokenStyle;
             apply(getType(tokenTypes, key, () => ({ color, ...styleFont({ isBold, isItalic }) })), options);
         }
-        for (const [css, options] of blockFormulas) apply(getType(formulaTypes, css, () => ({ backgroundColor: `transparent; ${css}` })), options);
+        for (const [css, options] of backgrounds) apply(getType(backgroundTypes, css, () => ({ backgroundColor: `transparent; ${css}` })), options);
         for (const [kind, type] of markupTypes) apply(type, markup.get(kind) ?? []);
         for (const type of previous?.keys.keys() ?? []) if (!keys.has(type)) editor.setDecorations(type, []);
         drawn.set(editor, { version, lines, keys });
@@ -100,12 +101,12 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                     reportError(error);
                 }
             }
-            // Each keystroke in a formula makes a new image with a type of its own.
+            // Each keystroke in a formula or a table makes new images with types of their own.
             const used = new Set(vscode.window.visibleTextEditors.flatMap((editor) => [...(drawn.get(editor)?.keys.keys() ?? [])]));
-            for (const [css, type] of formulaTypes) {
+            for (const [css, type] of backgroundTypes) {
                 if (used.has(type)) continue;
                 type.dispose();
-                formulaTypes.delete(css);
+                backgroundTypes.delete(css);
             }
         });
     };
@@ -144,6 +145,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         highlighter?.dispose();
         highlighter = next;
         renderers.highlight = next?.highlight;
+        renderers.renderTable = next && createTableRenderer({ link: theme.colors['textLink.foreground'] ?? next.foreground, ...next });
         for (const type of tokenTypes.values()) {
             type.dispose();
             vscode.window.visibleTextEditors.forEach((editor) => drawn.get(editor)?.keys.delete(type));
@@ -157,7 +159,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const start = () => {
         if (!isLoaded && vscode.window.visibleTextEditors.some(({ document }) => document.languageId === 'markdown')) {
             isLoaded = true;
-            // Without formulas or code colors, the rest of the feature still works.
+            // Without formulas, or without code colors and tables, the rest of the feature still works.
             loadFormulas().catch(reportError);
             loadTheme().catch(reportError);
         }
@@ -181,7 +183,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     return new vscode.Disposable(() => {
         isDisposed = true;
         clearImmediate(pendingDraw);
-        vscode.Disposable.from(...listeners, ...markupTypes.values(), ...tokenTypes.values(), ...formulaTypes.values()).dispose();
+        vscode.Disposable.from(...listeners, ...markupTypes.values(), ...tokenTypes.values(), ...backgroundTypes.values()).dispose();
         highlighter?.dispose();
     });
 }

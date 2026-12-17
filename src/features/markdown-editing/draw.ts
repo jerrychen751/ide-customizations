@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import type { Formula } from './formula.ts';
 import type { CodeToken } from './highlighter.ts';
 import type { LocatedImage } from './images.ts';
-import type { CodeBlock, HeadingKind, Markup, MarkupKind, Span, TableCell } from './markup.ts';
+import type { CodeBlock, HeadingKind, Markup, MarkupKind, Span } from './markup.ts';
 import { HEADING_SIZES, injectCss } from './styles.ts';
+import type { EditorMetrics, TableRenderer } from './table.ts';
 
 export interface TokenStyle {
     color: string;
@@ -11,16 +12,17 @@ export interface TokenStyle {
     isBold: boolean;
 }
 
-// What one editor should show. The keys are markup kinds, token styles as JSON, and the CSS of formulas that stand on their own line.
+// What one editor should show. The keys are markup kinds, token styles as JSON, and the CSS of what is as wide as the editor: formulas on their own line and rows of tables.
 export interface Drawing {
     markup: Map<MarkupKind, vscode.DecorationOptions[]>;
     tokens: Map<string, vscode.DecorationOptions[]>;
-    blockFormulas: Map<string, vscode.DecorationOptions[]>;
+    backgrounds: Map<string, vscode.DecorationOptions[]>;
 }
 
 export interface Renderers {
     renderFormula?: (tex: string, isDisplayMath: boolean) => Formula | undefined;
     highlight?: (code: string, language: string) => CodeToken[];
+    renderTable?: TableRenderer;
     // Finds nothing until it is known that the image is there.
     locateImage?: (document: vscode.TextDocument, address: string) => LocatedImage | undefined;
 }
@@ -28,8 +30,8 @@ export interface Renderers {
 // The TeX fonts have smaller letters than the fonts people use for code.
 const FORMULA_SCALE = 1.2;
 
-export function drawMarkup(document: vscode.TextDocument, markups: Markup[], cursors: Span[], lines: Span, { renderFormula, highlight, locateImage }: Renderers): Drawing {
-    const drawing: Drawing = { markup: new Map(), tokens: new Map(), blockFormulas: new Map() };
+export function drawMarkup(document: vscode.TextDocument, markups: Markup[], cursors: Span[], lines: Span, { renderFormula, highlight, renderTable, locateImage }: Renderers): Drawing {
+    const drawing: Drawing = { markup: new Map(), tokens: new Map(), backgrounds: new Map() };
     const window = { from: document.offsetAt(new vscode.Position(lines.from, 0)), to: document.offsetAt(document.lineAt(lines.to).range.end) };
     const toRange = ({ from, to }: Span) => new vscode.Range(document.positionAt(from), document.positionAt(to));
     const text = document.getText();
@@ -37,27 +39,17 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], cur
     const lineSetting = settings.get<number>('lineHeight', 0);
     // The height of a line in em, by VS Code's own rules: 0 means automatic, and a small number is a multiple of the font size instead of pixels.
     const automatic = process.platform === 'darwin' ? 1.5 : 1.35;
-    const lineHeight = lineSetting === 0 ? automatic : lineSetting < 8 ? lineSetting : lineSetting / settings.get<number>('fontSize', 12);
-    const measureCell = ({ columns, formulas }: TableCell) => {
-        let em = 0;
-        for (const { from, to, tex } of formulas) {
-            const formula = renderFormula?.(tex, false);
-            if (formula) em += formula.width * scaleInlineFormula(formula, 1, lineHeight);
-            else columns += to - from;
-        }
-        return { columns, em };
-    };
-    const widths = new Map<TableCell[], string>();
-    // A cell with a formula is measured in two units, and only the window knows how many columns there are in an em, so the widest cell is left to CSS.
-    const measureColumn = (cells: TableCell[]) => {
-        let width = widths.get(cells);
-        if (!width) {
-            const sizes = cells.map(measureCell);
-            const widest = Math.max(0, ...sizes.filter(({ em }) => !em).map(({ columns }) => columns));
-            width = `max(${[`${widest}ch`, ...sizes.filter(({ em }) => em).map(formatSize)].join(', ')})`;
-            widths.set(cells, width);
-        }
-        return width;
+    const fontSize = settings.get<number>('fontSize', 12);
+    const lineHeight = lineSetting === 0 ? automatic : lineSetting < 8 ? lineSetting : lineSetting / fontSize;
+    const wordWrapColumn = settings.get<number>('wordWrapColumn', 80);
+    const metrics: EditorMetrics = {
+        fontFamily: settings.get<string>('fontFamily', 'monospace'),
+        fontSize,
+        lineHeight: Math.round(lineHeight * fontSize),
+        tabSize: settings.get<number>('tabSize', 4),
+        // VS Code leaves two pixels free beside the scroll bar.
+        rightMargin: settings.get<number>('scrollbar.verticalScrollbarSize', 14) + 2,
+        findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[settings.get<string>('wordWrap', 'on')] ?? columns,
     };
 
     for (const markup of markups) {
@@ -70,13 +62,10 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], cur
             const formula = renderFormula?.(markup.tex!, markup.isDisplayMath!);
             if (!formula) continue;
             addTo(drawing.markup, 'hidden', { range });
-            if (markup.isDisplayMath) addTo(drawing.blockFormulas, formatBlockFormula(formula, range, document, lineHeight), { range: findAnchor(range) });
+            if (markup.isDisplayMath) addTo(drawing.backgrounds, formatBlockFormula(formula, range, document, lineHeight), { range: findAnchor(range) });
             else {
-                const { image, width, height, depth } = formula;
-                const scale = scaleInlineFormula(formula, markup.headingLevel ? HEADING_SIZES[`heading${markup.headingLevel}` as HeadingKind] : 1, lineHeight);
-                // The margins make the line see a box no taller than a letter, so a tall formula does not push its line down.
-                const margin = `${0.8 - (height - depth) * scale}em 0 ${-depth * scale}em`;
-                const css = `display: inline-block; width: ${width * scale}em; height: ${height * scale}em; margin: ${margin}; background: currentColor; -webkit-mask: url("${image}") center / 100% 100% no-repeat;`;
+                // A formula may reach a little into the space between two lines, but not into their text.
+                const { css } = formatInlineFormula(formula, markup.headingLevel ? HEADING_SIZES[`heading${markup.headingLevel}` as HeadingKind] : 1, lineHeight * 1.15);
                 addTo(drawing.markup, 'formula', { range, renderOptions: { before: { contentText: '', ...injectCss(css) } } });
             }
         } else if (kind === 'imageBlock' || kind === 'image') {
@@ -91,19 +80,13 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], cur
             const css = `display: inline-block; vertical-align: top; width: ${height * 6}em; height: ${height}em; margin: ${top}em 0 ${lineHeight - height - top}em; background: url("${image.cssAddress}") left center / contain no-repeat;`;
             addTo(drawing.markup, 'hidden', { range });
             addTo(drawing.markup, kind, { range, hoverMessage, renderOptions: { before: { contentText: '', ...injectCss(css) } } });
-        } else if (kind === 'tableGap' || kind === 'tableRule') {
-            const parts = ['0px'];
-            if (markup.gap) {
-                const { table: { columns, alignments }, column, left, right } = markup.gap;
-                const formatFreeSpace = (cell: TableCell, at: number) => `(${measureColumn(columns[at])} - ${formatSize(measureCell(cell))}) * ${alignments[at] === 'center' ? 0.5 : 1}`;
-                parts[0] = left ? '2ch' : '1ch';
-                if (left && alignments[column - 1] !== 'right') parts.push(formatFreeSpace(left, column - 1));
-                if (alignments[column] !== 'left') parts.push(formatFreeSpace(right, column));
-            }
-            const width = `calc(${parts.join(' + ')})`;
-            const grid = markup.table ? formatGrid(markup.table.columns.map(measureColumn), width, markup.rowLine!) : '';
-            if (markup.gap) addTo(drawing.markup, 'hidden', { range });
-            addTo(drawing.markup, kind, { range, renderOptions: { before: { contentText: '', ...injectCss(`display: inline-block; width: ${width}; ${grid}`) } } });
+        } else if (kind === 'tableRow') {
+            const { table } = markup;
+            const row = renderTable?.(text, table!, metrics, renderFormula)[table!.rows.findIndex(({ from }) => from === markup.from)];
+            if (!row) continue;
+            addTo(drawing.markup, 'hidden', { range });
+            addTo(drawing.backgrounds, row.fromTop, { range: toRange({ from: markup.from, to: markup.from + 1 }) });
+            addTo(drawing.backgrounds, row.fromBottom, { range: toRange({ from: markup.to - 1, to: markup.to }) });
         } else if (kind === 'codeLanguage') {
             const lift = markup.isRaised ? 'position: relative; top: -0.2em;' : '';
             addTo(drawing.markup, kind, { range, renderOptions: { before: { contentText: markup.code!.language, ...injectCss(`color: var(--vscode-editor-foreground); opacity: 0.8; ${lift}`) } } });
@@ -135,26 +118,11 @@ function addTo<Key>(map: Map<Key, vscode.DecorationOptions[]>, key: Key, option:
     else map.set(key, [option]);
 }
 
-// A formula may reach a little into the space between two lines, but not into their text.
-function scaleInlineFormula({ height }: Formula, textSize: number, lineHeight: number): number {
-    return Math.min(FORMULA_SCALE * textSize, (lineHeight * 1.15) / height);
-}
-
-function formatSize({ columns, em }: { columns: number; em: number }): string {
-    return em ? `(${columns}ch + ${em}em)` : `${columns}ch`;
-}
-
-// The lines of a table, drawn behind one of its rows. They belong to the space in front of the first cell, whose box reaches under the rest of the row without pushing it aside.
-function formatGrid(columnWidths: string[], gapWidth: string, rowLine: NonNullable<Markup['rowLine']>): string {
-    const widths = columnWidths.map((width) => `${width} + 2ch`);
-    const total = `${widths.join(' + ')} + 1px`;
-    const color = 'color-mix(in srgb, var(--vscode-editor-foreground) 30%, transparent)';
-    const line = `linear-gradient(${color}, ${color})`;
-    const backgrounds = [
-        `${line} ${rowLine} / 100% 1px no-repeat`,
-        ...[...widths, ''].map((_width, i) => `${line} calc(${['0px', ...widths.slice(0, i)].join(' + ')}) 0 / 1px 100% no-repeat`),
-    ];
-    return `height: 1lh; vertical-align: top; padding-right: calc(${total} - ${gapWidth}); margin-right: calc(${gapWidth} - (${total})); pointer-events: none; background: ${backgrounds.join(', ')};`;
+export function formatInlineFormula({ image, width, height, depth }: Formula, textSize: number, maxHeight: number): { css: string; width: number; depth: number } {
+    const scale = Math.min(FORMULA_SCALE * textSize, maxHeight / height);
+    // The margins make the line see a box no taller than a letter, so a tall formula does not push its line down.
+    const margin = `${0.8 - (height - depth) * scale}em 0 ${-depth * scale}em`;
+    return { css: `display: inline-block; width: ${width * scale}em; height: ${height * scale}em; margin: ${margin}; background: currentColor; -webkit-mask: url("${image}") center / 100% 100% no-repeat;`, width: width * scale, depth: depth * scale };
 }
 
 // A formula on its own line is drawn as the background of one character, stretched to the width of the editor. Only a background can be centered, because the text of a line is as wide as its content.

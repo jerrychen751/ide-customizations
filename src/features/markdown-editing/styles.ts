@@ -43,10 +43,8 @@ const STYLES: Record<MarkupKind, vscode.DecorationRenderOptions> = {
     // What these show differs from place to place, so it is set where they are drawn.
     codeLanguage: {},
     formula: {},
-    tableRule: {},
-    tableGap: {},
+    tableRow: {},
     imageBlock: {},
-    tableHeader: styleFont({ isBold: true }),
     bullet: { before: { contentText: '•', color: MUTED, ...injectCss('display: inline-block; width: 1ch; text-align: center;') } },
     orderedMark: { color: MUTED },
     openTask: { before: { contentText: '', ...injectCss(`${CHECKBOX} border: 1px solid ${LINE_COLOR};`) } },

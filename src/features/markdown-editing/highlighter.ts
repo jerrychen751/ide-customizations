@@ -10,6 +10,8 @@ export interface CodeToken {
 }
 
 export interface CodeHighlighter {
+    foreground: string;
+    background: string;
     highlight: (code: string, language: string) => CodeToken[];
     dispose: () => void;
 }
@@ -20,7 +22,8 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
         py3: 'python', python3: 'python', golang: 'go', h: 'c', cc: 'cpp', cxx: 'cpp', hh: 'cpp', hpp: 'cpp', postgres: 'sql', psql: 'sql', svg: 'xml',
     };
     const shiki = await createHighlighter({ themes: [theme as ThemeRegistration], langs: [] });
-    const foreground = shiki.getTheme(theme.name).fg.toLowerCase();
+    const { fg, bg: background } = shiki.getTheme(theme.name);
+    const foreground = fg.toLowerCase();
     const loaded = new Set<string>();
     const requested = new Set<string>();
     const cache = new Map<string, CodeToken[]>();
@@ -51,5 +54,5 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
         return tokens;
     };
 
-    return { highlight, dispose: () => shiki.dispose() };
+    return { foreground, background, highlight, dispose: () => shiki.dispose() };
 }
