@@ -87,8 +87,8 @@ export function createTableRenderer({ foreground, background, link, highlight }:
                 const height = sourceLines[row].reduce((sum, line) => sum + line[minColumns - 1], 0) * lineHeight;
                 const draw = (edge: 'top' | 'bottom') => {
                     const svg = `<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="display: grid; height: 100%; align-items: ${edge === 'top' ? 'start' : 'end'}"><style>${escapeXml(style)}</style><div class="page"><div class="row">${body}</div></div></div></foreignObject></svg>`;
-                    // Being in front covers the marks that a search leaves on the hidden source.
-                    return `z-index: 1; left: 0 !important; width: 100% !important; top: ${edge === 'top' ? 0 : lineHeight - height}px; height: ${height}px !important; background: url("data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}") 0 0 / 100% 100% no-repeat`;
+                    // Being in front covers the marks that a search leaves on the hidden source. The picture also reaches over the lines around its row, so clicks must pass through it.
+                    return `z-index: 1; pointer-events: none; left: 0 !important; width: 100% !important; top: ${edge === 'top' ? 0 : lineHeight - height}px; height: ${height}px !important; background: url("data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}") 0 0 / 100% 100% no-repeat`;
                 };
                 return { fromTop: draw('top'), fromBottom: draw('bottom') };
             });
