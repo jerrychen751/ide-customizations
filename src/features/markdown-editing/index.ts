@@ -5,7 +5,7 @@ import type { CodeHighlighter } from './highlighter.ts';
 import { createImageLocator } from './images.ts';
 import { registerLinkText } from './links.ts';
 import { collectMarkup, type Markup, type Span } from './markup.ts';
-import { createMarkupTypes } from './styles.ts';
+import { createMarkupTypes, styleFont } from './styles.ts';
 
 interface DrawnState {
     version: number;
@@ -50,7 +50,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
 
         for (const [key, options] of tokens) {
             const { color, isItalic, isBold } = JSON.parse(key) as TokenStyle;
-            apply(getType(tokenTypes, key, () => ({ color, fontStyle: isItalic ? 'italic' : undefined, fontWeight: isBold ? 'bold' : undefined })), options);
+            apply(getType(tokenTypes, key, () => ({ color, ...styleFont({ isBold, isItalic }) })), options);
         }
         for (const [css, options] of blockFormulas) apply(getType(formulaTypes, css, () => ({ backgroundColor: `transparent; ${css}` })), options);
         for (const [kind, type] of markupTypes) apply(type, markup.get(kind) ?? []);

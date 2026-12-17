@@ -1,9 +1,14 @@
 import * as vscode from 'vscode';
 import type { HeadingKind, MarkupKind } from './markup.ts';
 
-// VS Code has no option for most of what rendered text needs, such as a font size. It copies a decoration's text into its style sheet as is, so whatever follows the first semicolon applies as plain CSS.
+// VS Code has no option for most of what rendered text needs, such as a font size. It copies a decoration's text into its style sheet as is, so whatever follows the first semicolon applies as plain CSS. Nothing in front of the semicolon means that a line under or through the same text stays.
 export function injectCss(css: string): { textDecoration: string } {
-    return { textDecoration: `none; ${css}` };
+    return { textDecoration: `; ${css}` };
+}
+
+// While macOS reports an app that reads the screen, VS Code leaves out every decoration that uses its own options for bold and italic, even with screen reader support turned off in the settings.
+export function styleFont({ isBold, isItalic }: { isBold?: boolean; isItalic?: boolean }): { textDecoration?: string } {
+    return isBold || isItalic ? injectCss(`${isBold ? 'font-weight: bold;' : ''} ${isItalic ? 'font-style: italic;' : ''}`) : {};
 }
 
 export const HEADING_SIZES: Record<HeadingKind, number> = { heading1: 2, heading2: 1.7, heading3: 1.45, heading4: 1.25, heading5: 1.1, heading6: 1 };
@@ -23,8 +28,8 @@ const STYLES: Record<MarkupKind, vscode.DecorationRenderOptions> = {
     heading4: styleHeading('heading4'),
     heading5: styleHeading('heading5'),
     heading6: styleHeading('heading6'),
-    strong: { fontWeight: 'bold' },
-    emphasis: { fontStyle: 'italic' },
+    strong: styleFont({ isBold: true }),
+    emphasis: styleFont({ isItalic: true }),
     strikethrough: { textDecoration: 'line-through' },
     inlineCode: { backgroundColor: CODE_BACKGROUND, borderRadius: '3px' },
     link: { color: new vscode.ThemeColor('textLink.foreground'), textDecoration: 'underline; text-underline-position: auto !important; text-underline-offset: 0.2em !important' },
@@ -41,7 +46,7 @@ const STYLES: Record<MarkupKind, vscode.DecorationRenderOptions> = {
     tableRule: {},
     tableGap: {},
     imageBlock: {},
-    tableHeader: { fontWeight: 'bold' },
+    tableHeader: styleFont({ isBold: true }),
     bullet: { before: { contentText: '•', color: MUTED, ...injectCss('display: inline-block; width: 1ch; text-align: center;') } },
     orderedMark: { color: MUTED },
     openTask: { before: { contentText: '', ...injectCss(`${CHECKBOX} border: 1px solid ${LINE_COLOR};`) } },
@@ -60,7 +65,7 @@ const STYLES: Record<MarkupKind, vscode.DecorationRenderOptions> = {
 
 // The letter spacing has no effect of its own. It makes VS Code measure the line instead of assuming that every character is one cell wide, which keeps the cursor where the text is.
 function styleHeading(kind: HeadingKind): vscode.DecorationRenderOptions {
-    return { fontWeight: 'bold', letterSpacing: '0px', ...injectCss(`font-size: ${HEADING_SIZES[kind]}em;`), rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen };
+    return { letterSpacing: '0px', ...injectCss(`font-weight: bold; font-size: ${HEADING_SIZES[kind]}em;`), rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen };
 }
 
 export function createMarkupTypes(): Map<MarkupKind, vscode.TextEditorDecorationType> {
