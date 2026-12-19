@@ -127,6 +127,14 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     // A picture stands behind the first character of the hidden source that it is drawn for. VS Code measures the place in front of that source at the character, which is then at the left of the picture.
     const toPictureRange = ({ from, to }: Span) => toRange({ from: from + 1, to });
 
+    // The formulas in the text that fill the height of a line, by line. Two of them that can be right above each other have to stay in their own lines.
+    const tallFormulas = new Map<number, number[]>();
+    for (const { from, to, kind, tex, isDisplayMath } of markups) {
+        if (kind !== 'formula' || isDisplayMath || !isTouching({ from, to }, window) || (formulas?.render(tex!, false)?.height ?? 0) * FORMULA_SCALE <= lineHeight * 0.9) continue;
+        const { line, character } = document.positionAt(from);
+        tallFormulas.set(line, [...(tallFormulas.get(line) ?? []), character]);
+    }
+
     for (const [i, markup] of markups.entries()) {
         const { kind, source } = markup;
         if (!isTouching(markup, window)) continue;
@@ -150,9 +158,13 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
                 // A formula may reach a little into the space between two lines, but not into their text. In a heading it can be as tall as the letters there. All of this is in em of the text around the formula, whose baseline is about 0.35 em below the middle of the line.
                 const heading = headings.at(-1);
                 const line = lineHeight / (heading && heading.to >= markup.to ? HEADING_SIZES[heading.kind as HeadingKind] : 1);
-                const { css, width, height, depth } = formatInlineFormula(formula, Math.max(line * 1.15, 1));
-                const below = Math.max(line * 0.6 - 0.35, 0.17);
-                const shift = depth > below ? below - depth : Math.max(0, height - depth - Math.max(line * 0.55 + 0.35, 1.1));
+                const { start } = range;
+                // A long line can wrap, and a formula further on in it is then in the next row.
+                const isTight = tallFormulas.has(start.line - 1) || tallFormulas.has(start.line + 1) || tallFormulas.get(start.line)?.some((character) => Math.abs(character - start.character) > 40);
+                const [reachAbove, reachBelow] = isTight ? [0.45, 0.45] : [0.55, 0.6];
+                const { css, width, height, depth } = formatInlineFormula(formula, Math.max(line * (reachAbove + reachBelow), 1));
+                const below = Math.max(line * reachBelow - 0.35, 0.17);
+                const shift = depth > below ? below - depth : Math.max(0, height - depth - Math.max(line * reachAbove + 0.35, 1.1));
                 inlineFormulas.push({ markup, css: `${css} min-width: ${Math.min(width * 0.6, 3)}em; position: relative; top: ${shift}em;` });
                 // A letter of the fonts that people use for code is about 0.6 em wide.
                 formulaWidths.set(markup.from, width / 0.6);
@@ -298,7 +310,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             return [isWrapped ? writeByWidth(widest, metrics.rightMargin, (columns) => `font-size: ${pickSize(columns)}em;`) : `font-size: ${pickSize(Infinity)}em;`];
         });
         // The large letters reach into the line below, and stay in front of a table that is drawn there.
-        addTo(drawing.sized, `font-weight: bold; position: relative; z-index: 1; ${metrics.styleContainer('.view-lines')} ${size}`, { range: toRange(markup) });
+        addTo(drawing.sized, `font-weight: bold; position: relative; z-index: 1; &:empty { position: static; } ${metrics.styleContainer('.view-lines')} ${size}`, { range: toRange(markup) });
     }
     for (const { markup, css } of inlineFormulas) {
         const width = formulaWidths.get(markup.from)!;
@@ -335,7 +347,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     }
     for (let i = 0; i < hidden.length; i++) {
         let { from, to } = hidden[i];
-        while (i + 1 < hidden.length && hidden[i + 1].from <= to) to = Math.max(to, hidden[++i].to);
+        while (i + 1 < hidden.length && hidden[i + 1].from <= to && !(hidden[i + 1].from === to && formulaWidths.has(to))) to = Math.max(to, hidden[++i].to);
         for (const [number, whole] of text.slice(from, to).split('\n').entries()) {
             const next = from + whole.length + 1;
             // With the first half of a Windows line ending hidden as well, a click to the right of the line would not find its end.
