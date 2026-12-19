@@ -31,10 +31,11 @@ export async function readActiveTheme(): Promise<ColorTheme | undefined> {
     const settings = vscode.workspace.getConfiguration();
     const followsSystem = settings.get<boolean>('window.autoDetectColorScheme');
     const name = settings.get<string>(followsSystem ? `workbench.preferred${isLight ? 'Light' : 'Dark'}ColorTheme` : 'workbench.colorTheme')!;
-    for (const { packageJSON, extensionUri } of vscode.extensions.all) {
-        const themes: { id?: string; label: string; path: string }[] = packageJSON.contributes?.themes ?? [];
-        const theme = themes.find(({ id, label }) => (id ?? label) === name);
-        if (theme) return { name, type: isLight ? 'light' : 'dark', ...(await readThemeFile(vscode.Uri.joinPath(extensionUri, theme.path))) };
+    const themes = vscode.extensions.all.flatMap(({ packageJSON, extensionUri }) => ((packageJSON.contributes?.themes ?? []) as { id?: string; label: string; path: string }[]).map(({ id, label, path }) => ({ name: id ?? label, file: vscode.Uri.joinPath(extensionUri, path) })));
+    // Newer versions of VS Code have shorter names for their own themes and still take the ones from before. For a theme that is gone, VS Code shows one of its own.
+    for (const candidate of [name, name.replace(/^Default (?=Dark|Light)/, ''), `Visual Studio ${isLight ? 'Light' : 'Dark'}`]) {
+        const theme = themes.find((other) => other.name === candidate);
+        if (theme) return { name: theme.name, type: isLight ? 'light' : 'dark', ...(await readThemeFile(theme.file)) };
     }
     return undefined;
 }
