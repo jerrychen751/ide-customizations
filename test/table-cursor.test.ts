@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { collectMarkup, listTables } from '../src/features/markdown-editing/markup.ts';
-import { applyEdits, coverText, findCell, findColumnGoal, findGoal, findHeldTable, findPadding, fitEdit, isWholeLines, keepCell, measureGoal, readGoal, readSheet, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from '../src/features/markdown-editing/table-cursor.ts';
+import { applyEdits, coverText, findCell, findColumnGoal, findGoal, findHeldTable, findPadding, fitEdit, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readSheet, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from '../src/features/markdown-editing/table-cursor.ts';
 
 const text = '| a1 | bb1    |\n|----|--------|\n| a2 | **b2** |\n|  | b3 |';
 const table = collectMarkup(text).find(({ kind }) => kind === 'tableRow')!.table!;
@@ -160,6 +160,7 @@ test('changes a table without breaking it apart', () => {
     // Over several cells the pipes stay, and so does text that comes back with the same pipes.
     assert.equal(change(`${head}| «c | d» |`, 'x'), `${head}| x^ |  |`);
     assert.equal(change(`${head}| «c | d» |`, 'C | D'), `${head}| C | D^ |`);
+    assert.equal(change(`${head}| «c | d\\»|e |`, 'C | D'), `${head}| C | D^\\|e |`);
     assert.equal(change(`${head}| «c | d» |`, 'x | y | z'), `${head}| x \\| y \\| z^ |  |`);
     // Without outer pipes, the first and the last cell need one to stay cells.
     assert.equal(change('a | b | c\n--|--|--\n«d | e» | f', ''), 'a | b | c\n--|--|--\n| ^ |  | f');
@@ -199,8 +200,18 @@ test('keeps a table apart from the text next to it', () => {
     assert.equal(separate(`${rows}«| e | f |\n\n»Next.`, ''), `${rows}\nNext.`);
     assert.equal(separate(`${rows}«| e | f |\n»# Next`, ''), `${rows}# Next`);
     assert.equal(separate('a | b\n--|--\nc | d\n«\n»Next.', ''), 'a | b\n--|--\nc | d\n\nNext.');
+    // The line between two tables keeps them apart, and a line that is the header of the next table is no row of this one.
+    assert.equal(separate(`${rows}«\n»${rows}`, ''), `${rows}\n${rows}`);
+    assert.equal(separate(`a | b\n«x\n\n»${rows}`, ''), `a | b\n\n${rows}`);
+    assert.equal(separate(`${rows.trimEnd()}«\n\n»${rows}`, ''), `${rows}\n${rows}`);
+    assert.equal(separate(`${rows}«»\n${rows}`, '| e | f |'), `${rows}| e | f |\n\n${rows}`);
     const held = (marked: string, isForward: boolean) => findHeldTable(marked.replace('^', ''), listTables(collectMarkup(marked.replace('^', ''))), marked.indexOf('^'), isForward) !== undefined;
     assert.deepEqual([held(`${rows}\n^Next.`, false), held(`${rows}^\nNext.`, true), held(`Text.^\n${rows}`, true), held(`${rows}\n\n^Next.`, false)], [true, true, true, false]);
+});
+
+test('keeps the order of edits at one place', () => {
+    assert.equal(applyEdits('ab', [{ from: 1, to: 1, text: '1' }, { from: 1, to: 1, text: '2' }, { from: 0, to: 0, text: '0' }]), '0a12b');
+    assert.deepEqual(['|---|:-:|', '> | --- |', '--|--', '| a | b |', '| - a |', ''].map(isDashes), [true, true, true, false, false, false]);
 });
 
 test('writes an empty row and the text of a paste', () => {

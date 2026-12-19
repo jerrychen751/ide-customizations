@@ -110,14 +110,6 @@ export function measureGoal(text: string, table: Table, { column, distance }: Ro
     return left + measureLead(table, last, width) + distance;
 }
 
-// The place in a line that is this many columns of the screen further than an offset in it.
-export function findColumnPlace(text: string, offset: number, columns: number): number {
-    const [rest] = /^[^\r\n]*/.exec(text.slice(offset))!;
-    let width = 0;
-    const next = [...new Intl.Segmenter().segment(rest)].find(({ segment }) => (width += measureCharacter(segment)) > columns);
-    return offset + (next?.index ?? rest.length);
-}
-
 // Where the text of each column starts, and how wide the column is. The line in front of a column and the space next to its text take about two columns of the screen.
 function measureColumns(text: string, table: Table): { left: number; width: number }[] {
     let left = 1;
@@ -178,8 +170,8 @@ export function fitEdit(text: string, tables: Table[], edit: Edit): { edits: Edi
     if (!first && !last) return { edits: [edit], cursor: written.length };
     const readFrame = (stretch: string) => stretch.match(/\\?\||\n/g)?.filter((sign) => sign !== '\\|').join('');
     const isInCell = first?.cell === last?.cell;
-    // The same text in upper case, or with stars around it, has the same pipes as before.
-    if (!isInCell && readFrame(written) === readFrame(text.slice(from, to))) return { edits: [edit], cursor: written.length };
+    // The same text in upper case, or with stars around it, has the same pipes as before. A single pipe is typed.
+    if (!isInCell && written !== '|' && readFrame(written) === readFrame(text.slice(from, to))) return { edits: [guardPipe(text, edit)], cursor: written.length };
     const row = first?.table.rows[first.row];
     if (written === '|' && isInCell && canStartCell(first!, from)) return { edits: [edit], cursor: 1 };
     const parts = isInCell ? [{ from, to, ...keepCell(text, row!, edit) }] : coverText(text, tables, edit);
@@ -247,8 +239,15 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
         const cut = edits.find(({ from, to }) => from < bottom && to > bottom);
         const end = cut ? result.slice(0, move(cut.from)).replace(/\r?\n$/, '').length : move(bottom);
         const lineEnd = findLineEnd(text);
-        const start = move(top);
-        const above = start > 0 && result[start - 1] !== '\n' ? [{ from: start, to: start, text: lineEnd, isAboveCursor: false }] : [];
+        // Lines that went in right above the table.
+        const pushed = edits.filter(({ from, to, text: written }) => from === top && to === top && written.endsWith('\n')).reduce((sum, { text: { length } }) => sum + length, 0);
+        const start = move(top) + pushed;
+        const isCut = start > 0 && result[start - 1] !== '\n';
+        const lineAbove = result.slice(0, start).split(/\r?\n/).at(isCut ? -1 : -2) ?? '';
+        // A line with a pipe would be the header of the table. It gets there with new lines, or when the lines below it go away.
+        const isNew = pushed > 0 || edits.some(({ from, to }) => from < top && to === top);
+        const gap = `${isCut ? lineEnd : ''}${isNew && lineAbove.includes('|') ? `${readPrefix(lineAbove).trimEnd()}${lineEnd}` : ''}`;
+        const above = gap ? [{ from: start, to: start, text: gap, isAboveCursor: !isCut }] : [];
         const isPiped = /^[^|\w]*\|/.test(table.rows[0].lines[0]);
         const readText = (line: string) => (table.isInQuote ? line.slice(readPrefix(line).length) : line.trim());
         // A line that starts with a pipe is meant as a row. Without a pipe at its start it can only be meant as one where the rows of the table have none either.
@@ -256,13 +255,20 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
         let below = readLineBelow(result, end);
         if (below.line === readLineBelow(text, bottom).line) return above;
         // A row that goes into the blank line below a table can have text in the line below it.
-        while (isMeant(readText(below.line))) below = readLineBelow(result, below.end);
+        const isHeader = ({ line, end: lineStop }: typeof below) => line.includes('|') && isDashes(readLineBelow(result, lineStop).line);
+        while (isMeant(readText(below.line)) && !isHeader(below)) below = readLineBelow(result, below.end);
         return isRow(readText(below.line)) ? [...above, { from: below.start, to: below.start, text: `${readPrefix(below.line).trimEnd()}${lineEnd}`, isAboveCursor: true }] : above;
-    });
+    }).filter(({ from }, i, all) => all.findIndex((other) => other.from === from) === i);
 }
 
 export function applyEdits(text: string, edits: Edit[]): string {
-    return [...edits].sort((a, b) => b.from - a.from || b.to - a.to).reduce((result, { from, to, text: added }) => `${result.slice(0, from)}${added}${result.slice(to)}`, text);
+    // Texts put in at the same place stay in the order of the edits, as VS Code does it.
+    return [...edits].reverse().sort((a, b) => b.from - a.from || b.to - a.to).reduce((result, { from, to, text: added }) => `${result.slice(0, from)}${added}${result.slice(to)}`, text);
+}
+
+// Whether a line is the one of dashes between a header and its rows. A row can have a single dash in each cell.
+export function isDashes(line: string): boolean {
+    return /^[\s>|]*(:?-{2,}:?|:-+:?|-+:)\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(line) && line.includes('|');
 }
 
 // How the file ends its lines.
