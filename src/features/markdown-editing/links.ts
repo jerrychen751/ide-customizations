@@ -12,10 +12,20 @@ export function registerLinkText(parseDocument: (document: vscode.TextDocument) 
             asking.add(uri);
             try {
                 const labels = parseDocument(document).filter(({ kind }) => kind === 'link');
-                const links = await vscode.commands.executeCommand<vscode.DocumentLink[]>('vscode.executeLinkProvider', document.uri, labels.length);
+                // VS Code works out where a link to a file leads only for as many links as it is told to, and it counts every address in the text.
+                const links = (await vscode.commands.executeCommand<vscode.DocumentLink[]>('vscode.executeLinkProvider', document.uri, Number.MAX_SAFE_INTEGER))
+                    .map(({ range: { start, end }, target }) => ({ from: document.offsetAt(start), to: document.offsetAt(end), target }))
+                    .sort((a, b) => a.from - b.from);
+                let next = 0;
+                let labelEnd = 0;
                 return labels.flatMap(({ from, to, wholeLink }) => {
-                    const whole = new vscode.Range(document.positionAt(wholeLink!.from), document.positionAt(wholeLink!.to));
-                    const target = links.find(({ range }) => whole.contains(range))?.target;
+                    // A picture in the label of a link leads where the link does.
+                    if (wholeLink!.to <= labelEnd) return [];
+                    labelEnd = to;
+                    while (next < links.length && links[next].from < wholeLink!.from) next++;
+                    // The address comes last. The label can be a picture, which has an address of its own.
+                    let target: vscode.Uri | undefined;
+                    for (; next < links.length && links[next].to <= wholeLink!.to; next++) target = links[next].target;
                     return target ? [new vscode.DocumentLink(new vscode.Range(document.positionAt(from), document.positionAt(to)), target)] : [];
                 });
             } finally {
