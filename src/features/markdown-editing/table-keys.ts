@@ -1,0 +1,950 @@
+import * as vscode from 'vscode';
+import { collectMarkup, listTables, type Markup, type Span, type Table } from './markup.ts';
+import { applyEdits, canStartCell, type CellPlace, type Edit, findCell, findColumnGoal, findColumnPlace, findEdges, findGoal, findHeldTable, findLineEnd, findPadding, fitEdit, guardPipe, isWholeLines, keepCell, measureGoal, readGoal, readPrefix, readSheet, type RowGoal, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from './table-cursor.ts';
+
+interface TableKeys extends vscode.Disposable {
+    // The tables that show as they are written, because the user asked to edit one of them that way.
+    findSourceTables: (editor: vscode.TextEditor) => Table[];
+    // Looks again at where the cursor is, for when the tables start to be drawn.
+    refresh: () => void;
+}
+
+type Move = 'left' | 'right' | 'wordLeft' | 'wordRight' | 'start' | 'end' | 'up' | 'down';
+
+// A cursor has both ends in the same place.
+interface Ends {
+    anchor: number;
+    active: number;
+}
+
+// An end outside of the cells of the drawn tables has no place.
+interface CellSelection extends Span, Ends {
+    anchorPlace?: CellPlace;
+    activePlace?: CellPlace;
+    // Whether it has text of more than one cell, or of a cell and of what is around the table.
+    isSpanning: boolean;
+}
+
+// What a selection takes of a cell, by the row and the column of the cell.
+interface CopiedCell {
+    row: number;
+    column: number;
+    text: string;
+    isWhole: boolean;
+}
+
+// What to change in the file, and the selections to leave behind as places in the changed file.
+interface Plan {
+    edits: Edit[];
+    selections: Ends[];
+    // Whether Undo stops in front of the change.
+    isOwnStep?: boolean;
+}
+
+// The file and the cursors after all that the keys asked for.
+interface Target {
+    document: vscode.TextDocument;
+    text: string;
+    selections: Ends[];
+    // What to change in the file as it is now, when the user typed nothing since.
+    edits?: Edit[];
+    // Whether Undo stops in front of the change.
+    isOwnStep: boolean;
+}
+
+// A drawn table has no place for a cursor on a pipe or in the line of dashes, and a key that works on the source would break the rows apart. So in a table the cursor stays in the cells, and the keys move and edit by cell. The shortcuts in package.json are on while the cursor is in a drawn table.
+export function registerTableKeys(parseDocument: (document: vscode.TextDocument) => Markup[], isDrawing: () => boolean, redraw: () => void): TableKeys {
+    const contexts = new Map<string, boolean>();
+    // What the editor is being brought to. The user types on while a change is on its way to the editor, and those letters land where the cursor still is. They are added to the target where they belong, so that keys and letters count in the order they were pressed.
+    let target: Target | undefined;
+    let arrival: Promise<void> | undefined;
+    // The edits on their way to the editor, and the version of the file that they are for.
+    let sent: { version: number; edits: Edit[] } | undefined;
+    // Where the cursors of the editor can be while it is being brought to the target. Only a letter in one of these places comes from the user.
+    let landings: Span[] = [];
+    // The selections that the last changes left behind, by the text after each one. VS Code does not know them when it does a change again.
+    let reached: { document: vscode.TextDocument; selections: Map<string, Ends[]> } | undefined;
+    // The lines of the table that shows as source. They move along with the edits above them and in them.
+    let sourceLines: { document: vscode.TextDocument; lines: Span } | undefined;
+    // Where the cursors were before they last moved, which tells the way a cursor was going.
+    let lastActives: { document: vscode.TextDocument; version: number; offsets: number[] } | undefined;
+    // The line of the cursor, and the column that it goes up and down in outside of the tables.
+    let lastLine: number | undefined;
+    let lastColumn = 0;
+    // Where the cursors that go up and down want to be in every row, so that a short cell or a short row on the way does not keep them to the left.
+    let goals: { actives: number[]; values: RowGoal[] } | undefined;
+    // What the last delete left behind: the text, the cursor, and the rows that it took all text out of. Deletes that follow each other are undone together, as VS Code does with its own.
+    let lastDelete: { text: string; active: number; rows?: Span; isNewRow?: boolean } | undefined;
+    // The file in front as it was when its cursors last moved or its text last changed, with its drawn tables.
+    let settled: { document: vscode.TextDocument; version: number; text: string; tables: Table[]; selections: Span[] } | undefined;
+    // A change of a saved file, and the file before it. The news that the file is now different from the one on the disk comes right after it, unless the change itself came from the disk.
+    let unsure: { event: vscode.TextDocumentChangeEvent; before: typeof settled } | undefined;
+    // Texts of a file that came about by a change that a second one set right. Undo and Redo do not stop at them.
+    let halves: { document: vscode.TextDocument; texts: string[] } | undefined;
+    // What was last copied or cut from several cells, cell by cell.
+    let copied: { text: string; cells: CopiedCell[] } | undefined;
+    // The version of a file that came about by Redo.
+    let redone: { document: vscode.TextDocument; version: number } | undefined;
+    // Whether Cursor Undo is on its way through the places where the cursor was.
+    let isGoingBack = false;
+    let selectionCount = 0;
+    let moveCount = 0;
+    let settleTimer: NodeJS.Timeout | undefined;
+    let pendingContext: NodeJS.Immediate | undefined;
+    // How many tables the file in front had when the cursor last moved.
+    let tableCount = 0;
+
+    const findLines = (document: vscode.TextDocument, table: Table): Span => ({ from: document.positionAt(table.rows[0].from).line, to: document.positionAt(table.to).line });
+
+    const findSourceTables = ({ document, visibleRanges }: vscode.TextEditor) => {
+        // Folded lines are missing between the ranges in view, and a table cannot be drawn over lines that are not there.
+        const spans = visibleRanges.slice(1).map(({ start }, i) => ({ from: visibleRanges[i].end.line + 1, to: start.line - 1 }));
+        if (sourceLines?.document === document) spans.push(sourceLines.lines);
+        if (spans.length === 0) return [];
+        return listTables(parseDocument(document)).filter((table) => {
+            const lines = findLines(document, table);
+            return spans.some(({ from, to }) => lines.from <= to && lines.to >= from);
+        });
+    };
+
+    // The tables whose cells the keys work in: none while tables are not drawn, and not the ones that show their source.
+    const findDrawnTables = (editor: vscode.TextEditor) => {
+        if (!isDrawing() || editor.document.languageId !== 'markdown' || editor.viewColumn === undefined) return [];
+        const shown = findSourceTables(editor);
+        return listTables(parseDocument(editor.document)).filter((table) => !shown.includes(table));
+    };
+
+    // The tables in the text that the keys are to work on.
+    const findTargetTables = (editor: vscode.TextEditor) => {
+        if (target?.document !== editor.document || target.text === editor.document.getText()) return findDrawnTables(editor);
+        const shown = findSourceTables(editor).map((table) => listTables(parseDocument(editor.document)).indexOf(table));
+        return isDrawing() ? listTables(collectMarkup(target.text)).filter((_table, i) => !shown.includes(i)) : [];
+    };
+
+    // Undefined when no end of a selection is in a cell of a drawn table, unless the key also means something next to one. A key then does what it does in any other text.
+    const readSelections = (editor: vscode.TextEditor, tables: Table[], isNextToTable = false): CellSelection[] | undefined => {
+        const ends = target?.document === editor.document ? target.selections : editor.selections.map(({ anchor, active }) => ({ anchor: editor.document.offsetAt(anchor), active: editor.document.offsetAt(active) }));
+        const found = ends.map(({ anchor, active }): CellSelection => {
+            const [anchorPlace, activePlace] = [findCell(tables, anchor), findCell(tables, active)];
+            return { anchor, active, from: Math.min(anchor, active), to: Math.max(anchor, active), anchorPlace, activePlace, isSpanning: anchorPlace?.cell !== activePlace?.cell };
+        });
+        return isNextToTable || found.some(({ anchorPlace, activePlace }) => anchorPlace || activePlace) ? found : undefined;
+    };
+
+    // VS Code scrolls to a cursor that its own keys move, but not to one that an extension sets. A row is drawn over all of its lines, so the ends of the rows next to it come into view with it.
+    const revealCursor = (editor: vscode.TextEditor) => {
+        const { document, selection } = editor;
+        const place = findCell(findDrawnTables(editor), document.offsetAt(selection.active));
+        if (!place) return editor.revealRange(new vscode.Range(selection.active, selection.active));
+        const { rows } = place.table;
+        editor.revealRange(new vscode.Range(document.positionAt(rows[place.row - 1]?.to ?? rows[place.row].from), document.positionAt(rows[place.row + 1]?.from ?? rows[place.row].to)));
+        // Only a range within one line also scrolls sideways, as a wide table needs without word wrap.
+        editor.revealRange(new vscode.Range(selection.active, selection.active));
+    };
+
+    // Carries out a plan, starting from where the plans before it lead. False when no cursor is in a drawn table, or when there is no plan because the key is for VS Code. By then the editor has done all that came before.
+    const perform = async (makePlan: (text: string, selections: CellSelection[], tables: Table[]) => Plan | undefined, isNextToTable = false): Promise<boolean> => {
+        const editor = vscode.window.activeTextEditor;
+        const tables = editor ? findTargetTables(editor) : [];
+        const selections = editor && readSelections(editor, tables, isNextToTable);
+        const text = target?.document === editor?.document ? target!.text : editor?.document.getText() ?? '';
+        const plan = selections && makePlan(text, selections, tables);
+        if (plan) await aimAt(editor!, text, tables, plan);
+        else await arrival;
+        return plan !== undefined;
+    };
+
+    const aimAt = (editor: vscode.TextEditor, text: string, tables: Table[], { edits, selections, isOwnStep = false }: Plan) => {
+        const added = edits.length > 0 ? separateTables(text, tables, edits) : [];
+        const move = (offset: number) => added.reduce((sum, { from, text: { length }, isAboveCursor }) => (from < offset || (from === offset && isAboveCursor) ? sum + length : sum), offset);
+        if (!target) landings = editor.selections.map(({ start, end }) => ({ from: editor.document.offsetAt(start), to: editor.document.offsetAt(end) }));
+        target = {
+            document: editor.document,
+            text: applyEdits(applyEdits(text, edits), added),
+            selections: selections.map(({ anchor, active }) => ({ anchor: move(anchor), active: move(active) })),
+            edits: target || added.length > 0 || text !== editor.document.getText() ? undefined : edits.filter(({ from, to, text: written }) => text.slice(from, to) !== written),
+            isOwnStep: isOwnStep || Boolean(target?.isOwnStep),
+        };
+        return (arrival ??= reachTarget(editor).finally(() => {
+            [target, arrival, sent] = [undefined, undefined, undefined];
+            refresh();
+        }));
+    };
+
+    const reachTarget = async (editor: vscode.TextEditor) => {
+        const { document } = editor;
+        const toPosition = (offset: number) => document.positionAt(offset);
+        // Every letter that the user types on the way takes another round.
+        for (let round = 0; target && round < 100; round++) {
+            const wanted = target;
+            const text = document.getText();
+            if (text !== wanted.text) {
+                const edits = wanted.edits ?? [findDifference(text, wanted.text)];
+                const { version } = document;
+                sent = { version, edits };
+                // VS Code refuses an edit when the text has changed since.
+                const isDone = await editor.edit((builder) => edits.forEach(({ from, to, text: added }) => builder.replace(new vscode.Range(toPosition(from), toPosition(to)), added)), { undoStopBefore: wanted.isOwnStep, undoStopAfter: false });
+                sent = undefined;
+                // Nothing can change a file that is open for reading only.
+                if (!isDone && document.version === version) return;
+                if (target) target = { ...target, edits: undefined, isOwnStep: target.isOwnStep && !isDone };
+                continue;
+            }
+            // VS Code undoes what is typed in one go together. Its own moves of the cursor end that, but setting the selections does not.
+            const { line, character } = toPosition(wanted.selections[0].active);
+            if (wanted.isOwnStep) void vscode.commands.executeCommand('_moveTo', { position: { lineNumber: line + 1, column: character + 1 } });
+            editor.selections = wanted.selections.map(({ anchor, active }) => new vscode.Selection(toPosition(anchor), toPosition(active)));
+            landings.push(...editor.selections.map(({ start, end }) => ({ from: document.offsetAt(start), to: document.offsetAt(end) })));
+            if (reached?.document !== document) reached = { document, selections: new Map() };
+            reached.selections.delete(text);
+            reached.selections.set(text, wanted.selections);
+            if (reached.selections.size > 20) reached.selections.delete(reached.selections.keys().next().value!);
+            // The answer comes after all that was typed before the cursor was there.
+            await vscode.commands.executeCommand('setContext', 'ideCustomizations.inMarkdownTable', Boolean(contexts.get('inMarkdownTable')));
+            if (target !== wanted) continue;
+            revealCursor(editor);
+            return;
+        }
+    };
+
+    const moveLandings = (contentChanges: readonly vscode.TextDocumentContentChangeEvent[]) => {
+        // A cursor next to an edit stays in front of what went in or goes behind it.
+        const move = (offset: number, isBehind: boolean) => contentChanges.reduce((sum, { rangeOffset: from, rangeLength, text: { length } }) => {
+            if (offset < from || (offset === from && !isBehind)) return sum;
+            return sum + (offset >= from + rangeLength ? length - rangeLength : from - offset + (isBehind ? length : 0));
+        }, offset);
+        landings = landings.flatMap(({ from, to }) => [false, true].map((isBehind) => ({ from: move(from, isBehind), to: move(to, isBehind) }))).filter((span, i, all) => all.findIndex(({ from, to }) => from === span.from && to === span.to) === i).slice(-20);
+    };
+
+    // Adds what the user typed since the last key to the target. Any other change of the file, such as Undo, takes the place of the target.
+    const followTyping = ({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent) => {
+        if (!target || target.document !== document) return;
+        const isLanding = contentChanges.every(({ rangeOffset, rangeLength }) => landings.some(({ from, to }) => rangeOffset <= to && rangeOffset + rangeLength >= from));
+        moveLandings(contentChanges);
+        const isSent = ({ rangeOffset, rangeLength, text }: vscode.TextDocumentContentChangeEvent) => sent!.edits.some((edit) => edit.from === rangeOffset && edit.to - edit.from === rangeLength && edit.text === text);
+        if (sent && document.version === sent.version + 1 && contentChanges.length === sent.edits.length && contentChanges.every(isSent)) return;
+        const typed = contentChanges[0].text;
+        const editor = vscode.window.activeTextEditor;
+        const { text, selections } = target;
+        if (!editor || !isLanding || reason !== undefined || typed === '' || typed.length > 2 || typed.includes('\n') || contentChanges.length !== selections.length) return (target = undefined);
+        const places = selections.map(({ anchor, active }): CellSelection => ({ anchor, active, from: Math.min(anchor, active), to: Math.max(anchor, active), isSpanning: true }));
+        // Most letters need no look at the tables: only a pipe or a backslash, a selection, and a line right below a row do.
+        const isPlain = !/[\\|]/.test(typed) && places.every(({ from, to }) => from === to && !/\|[^\n]*\n[\s>]*$/.test(text.slice(Math.max(0, from - 1000), from)));
+        const tables = isPlain ? [] : findTargetTables(editor);
+        // A bracket can come with its pair, and the cursor goes between them.
+        void aimAt(editor, text, tables, planText(text, places, tables, () => typed, /^[^\uD800-\uDFFF]{2}$/.test(typed) ? 1 : undefined));
+    };
+
+    const moveCursor = async ({ to, select: isSelecting = false }: { to: Move; select?: boolean }) => {
+        const isForward = to === 'right' || to === 'wordRight' || to === 'end' || to === 'down';
+        const isVertical = to === 'up' || to === 'down';
+        // How many columns of the screen the cursor was from the left when it left the table up or down.
+        let x: number | undefined;
+        const isDone = await perform((text, selections, tables) => {
+            const remembered = goals?.actives.length === selections.length && goals.actives.every((offset, i) => offset === selections[i].active) ? goals.values : undefined;
+            // A cursor that just left the table up or down goes back to the column it was in. The line right above or below the table counts as a row of it.
+            const entered = isVertical && remembered ? selections.map(({ active, activePlace }) => {
+                const table = activePlace ? undefined : tables.find((candidate) => findRowBeside(text, candidate, active, isForward) !== undefined);
+                return table && { table, row: findRowBeside(text, table, active, isForward)! };
+            }) : [];
+            if (!selections.every(({ activePlace }, i) => activePlace || entered[i])) {
+                // One line further, such as from a blank line to a paragraph.
+                const left = remembered && tables.find((table) => findRowBeside(text, table, selections[0].active, !isForward) !== undefined);
+                if (left) x = readPrefix(left.rows[0].lines[0]).length + measureGoal(text, left, remembered[0]);
+                return undefined;
+            }
+            const values = selections.map(({ active, activePlace }, i) => remembered?.[i] ?? readGoal(text, activePlace!, active));
+            const places = selections.map(({ anchor, active, from, to: end, activePlace }, i) => {
+                if (!activePlace) return stepRow(text, entered[i]!, values[i], isForward);
+                const { cell, table } = activePlace;
+                // Without Shift, a step left or right from a selection only puts the cursor at that end of it.
+                if (!isSelecting && from !== end && (to === 'left' || to === 'right')) return isForward ? end : from;
+                if (to === 'start' || to === 'end') return isForward ? cell.to : cell.from;
+                const place = isVertical ? stepRow(text, activePlace, values[i], isForward) : stepCursor(text, activePlace, active, isForward, to.startsWith('word'), isSelecting ? anchor : undefined);
+                if (place !== undefined) return place;
+                // Past the first or the last cell, the cursor leaves the table for the end of the line above it or the start of the line below, which is behind the > of a quote.
+                const { top, bottom } = findEdges(text, table);
+                if (isVertical) x = readPrefix(table.rows[0].lines[0]).length + measureGoal(text, table, values[i]);
+                const below = text.indexOf('\n', bottom) + 1;
+                return isForward ? below && below + readPrefix(text.slice(below)).length || undefined : top > 0 ? text.slice(0, top).replace(/\r?\n$/, '').length : undefined;
+            });
+            goals = undefined;
+            lastDelete = undefined;
+            // A table at the very start or end of the file has no line to leave to, so Up and Down make one.
+            if (places.length === 1 && places[0] === undefined && isVertical && !isSelecting) {
+                const lineEnd = findLineEnd(text);
+                const [edge, active] = isForward ? [text.length, text.length + lineEnd.length] : [0, 0];
+                return { edits: [{ from: edge, to: edge, text: lineEnd }], selections: [{ anchor: active, active }], isOwnStep: true };
+            }
+            const moved = selections.map(({ anchor, active }, i) => ({ anchor: isSelecting ? anchor : places[i] ?? active, active: places[i] ?? active }));
+            if (isVertical) goals = { actives: moved.map(({ active }) => active), values };
+            return { edits: [], selections: moved, isOwnStep: true };
+        }, isVertical);
+        const native = { left: 'cursorLeft', right: 'cursorRight', wordLeft: 'cursorWordLeft', wordRight: 'cursorWordEndRight', start: 'cursorHome', end: 'cursorEnd', up: 'cursorUp', down: 'cursorDown' }[to];
+        const count = ++moveCount;
+        if (!isDone) await vscode.commands.executeCommand(`${native}${isSelecting ? 'Select' : ''}`);
+        const editor = vscode.window.activeTextEditor;
+        if (x === undefined || !editor || editor.selections.length !== 1 || (isDone && editor.document.lineAt(editor.selection.active.line).isEmptyOrWhitespace)) return;
+        // VS Code counts from the start of a line as the screen shows it.
+        if (isDone && !isForward) await vscode.commands.executeCommand('cursorMove', { to: 'wrappedLineStart', select: isSelecting });
+        if (target || count !== moveCount) return;
+        const { document, selection: { anchor, active: { line } } } = editor;
+        const start = isForward ? new vscode.Position(line, 0) : editor.selection.active;
+        const active = findColumnPlace(document.getText(), document.offsetAt(start), x);
+        await aimAt(editor, document.getText(), [], { edits: [], selections: [{ anchor: isSelecting ? document.offsetAt(anchor) : active, active }] });
+    };
+
+    // Puts one more cursor into the same column of the next row.
+    const addCursor = async ({ to }: { to: 'up' | 'down' }) => {
+        const isDone = await perform((text, selections) => {
+            if (!selections.every(({ activePlace }) => activePlace)) return undefined;
+            const added = selections.flatMap(({ active, activePlace }) => {
+                const place = stepRow(text, activePlace!, readGoal(text, activePlace!, active), to === 'down');
+                return place === undefined || selections.some((selection) => selection.from <= place && place <= selection.to) ? [] : [{ anchor: place, active: place }];
+            });
+            return { edits: [], selections: [...selections, ...added].map(({ anchor, active }) => ({ anchor, active })) };
+        });
+        if (!isDone) await vscode.commands.executeCommand(to === 'up' ? 'editor.action.insertCursorAbove' : 'editor.action.insertCursorBelow');
+    };
+
+    const goToCell = async ({ to }: { to: 'next' | 'previous' | 'below' }) => {
+        const isDone = await perform((text, selections, tables) => {
+            // With one cursor in a table and another one outside, only the one that the key means something for does it.
+            if (to === 'below' && selections.some(({ activePlace }) => !activePlace)) return { ...planText(text, selections, tables, ({ activePlace }) => (activePlace ? undefined : findLineEnd(text))), isOwnStep: true };
+            lastDelete = undefined;
+            const places = selections.map(({ active, activePlace }) => {
+                if (!activePlace) return active;
+                if (to === 'below') return stepRow(text, activePlace, { column: activePlace.column, distance: Infinity }, true);
+                const cells = activePlace.table.rows.flatMap((row) => row.cells);
+                return cells[cells.indexOf(activePlace.cell) + (to === 'next' ? 1 : -1)]?.to;
+            });
+            // Two cursors that meet would be one.
+            if (new Set(places.map((place, i) => place ?? selections[i].active)).size < selections.length) return { edits: [], selections };
+            if (selections.length === 1 && selections[0].activePlace && to !== 'previous') {
+                const { table, row, column } = selections[0].activePlace;
+                const { cells, to: end } = table.rows[row];
+                // A row can have fewer cells than the table has columns. Tab makes the next one.
+                if (to === 'next' && column === cells.length - 1 && cells.length < table.alignments.length) {
+                    const added = text[end - 1] === '|' ? '  |' : ' |  |';
+                    const active = end + added.length - 2;
+                    return { edits: [{ from: end, to: end, text: added }], selections: [{ anchor: active, active }], isOwnStep: true };
+                }
+                // Past the last cell, the table gets a new row.
+                if (places[0] === undefined) return planRow(text, selections, () => ({ above: table.rows.length - 1, column: to === 'below' ? column : 0 }));
+            }
+            return { edits: [], selections: places.map((place, i) => ({ anchor: place ?? selections[i].active, active: place ?? selections[i].active })), isOwnStep: true };
+        });
+        if (isDone) return;
+        if (to === 'below') await vscode.commands.executeCommand('type', { text: '\n' });
+        else await vscode.commands.executeCommand(to === 'next' ? 'tab' : 'outdent');
+    };
+
+    const addRow = async ({ above: isAbove = false }: { above?: boolean } = {}) => {
+        const isDone = await perform((text, selections) => (
+            // The first row is the header, and a table has no row above it.
+            selections.some(({ activePlace }) => activePlace) ? planRow(text, selections, ({ row, column }) => (isAbove && row === 0 ? undefined : { above: isAbove ? row - 1 : row, column })) : undefined
+        ));
+        if (!isDone) await vscode.commands.executeCommand(isAbove ? 'editor.action.insertLineBefore' : 'editor.action.insertLineAfter');
+    };
+
+    // Puts an empty row below a row for every cursor in a table, and the cursor into it. Backspace takes the last one away again.
+    const planRow = (text: string, selections: CellSelection[], findRow: (place: CellPlace) => { above: number; column: number } | undefined): Plan => {
+        const plan = planChanges(selections, ({ activePlace }) => {
+            const found = activePlace && findRow(activePlace);
+            if (!found) return undefined;
+            const { rows, alignments } = activePlace.table;
+            const { to: end } = rows[found.above];
+            const row = writeEmptyRow(text.slice(text.lastIndexOf('\n', end - 1) + 1, end), alignments.length);
+            const lineEnd = findLineEnd(text);
+            return { edits: [{ from: end, to: end, text: `${lineEnd}${row.line}` }], cursor: lineEnd.length + row.rooms[Math.min(found.column, row.rooms.length - 1)] };
+        });
+        const [{ activePlace: first }] = selections;
+        const above = selections.length === 1 && first ? findRow(first)?.above : undefined;
+        lastDelete = above === undefined ? undefined : { text: applyEdits(text, plan.edits), active: plan.selections[0].active, rows: { from: above + 1, to: above + 1 }, isNewRow: true };
+        return { ...plan, isOwnStep: true };
+    };
+
+    // Moves, copies or deletes whole lines, with the commands of VS Code. The header stays in front of the line of dashes, and a row does not leave the table.
+    const changeRows = async ({ command }: { command: string }) => {
+        await arrival;
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) return;
+        const { document } = editor;
+        const text = document.getText();
+        const tables = findDrawnTables(editor);
+        const isUp = command.endsWith('moveLinesUpAction');
+        const isDeleting = command.endsWith('deleteLines');
+        const covered = editor.selections.map(findWholeLines);
+        let isInTable = false;
+        for (const table of tables) {
+            const lines = findLines(document, table);
+            const touching = covered.filter(({ from, to }) => from <= lines.to && to >= lines.from);
+            if (touching.length === 0) continue;
+            isInTable = true;
+            const rows = table.rows.flatMap(({ from }, row) => {
+                const { line } = document.positionAt(from);
+                return touching.some((span) => span.from <= line && line <= span.to) ? [row] : [];
+            });
+            const isWhole = rows.length === table.rows.length;
+            const isPart = touching.every(({ from, to }) => from >= lines.from && to <= lines.to);
+            if (isDeleting && isPart && covered.length === 1 && (isWhole || rows[0] > 0)) {
+                const plan = planRemoval(text, table, { from: rows[0], to: rows.at(-1)! });
+                const place = findCell([table], document.offsetAt(editor.selection.active));
+                const next = rows.at(-1)! + 1;
+                const goal = place && !isWhole ? findGoal(text, table, table.rows[next] ? next : rows[0] - 1, readGoal(text, place, document.offsetAt(editor.selection.active))) : undefined;
+                const active = goal === undefined ? plan.selections[0].active : goal - (table.rows[next] ? plan.edits[0].to - plan.edits[0].from : 0);
+                return aimAt(editor, text, tables, { ...plan, selections: [{ anchor: active, active }], isOwnStep: true });
+            }
+            // Rows cannot move or be copied together with lines from outside of the table.
+            if (isDeleting ? rows[0] === 0 && !isWhole : !isPart || rows[0] === 0 || (rows[0] === 1 && isUp) || (rows.at(-1) === table.rows.length - 1 && command.endsWith('moveLinesDownAction'))) return;
+        }
+        const jump = !isInTable && (isUp || command.endsWith('moveLinesDownAction')) ? planJump(editor, text, tables, isUp) : undefined;
+        if (jump) return aimAt(editor, text, tables, jump);
+        // The text below a blank line that moves down from a table would be a row of it.
+        const isHolding = command.endsWith('moveLinesDownAction') && covered.some(({ from, to }) => to + 1 < document.lineCount && !document.lineAt(to + 1).isEmptyOrWhitespace && tables.some((table) => findLines(document, table).to === from - 1));
+        if (!isHolding) await vscode.commands.executeCommand(command);
+    };
+
+    // Moves lines that are next to a table to the other side of it. One line further they would be rows of it.
+    const planJump = ({ document, selections }: vscode.TextEditor, text: string, tables: Table[], isUp: boolean): Plan | undefined => {
+        if (selections.length !== 1) return undefined;
+        const block = findWholeLines(selections[0]);
+        const table = tables.find((candidate) => {
+            const { from, to } = findLines(document, candidate);
+            const [first, last] = isUp ? [to, block.from] : [block.to, from];
+            return last === first + 1 || (last === first + 2 && /^[\s>]*$/.test(document.lineAt(first + 1).text));
+        });
+        if (!table) return undefined;
+        const { top, bottom } = findEdges(text, table);
+        const [from, to] = [document.offsetAt(new vscode.Position(block.from, 0)), document.offsetAt(document.lineAt(block.to).range.end)];
+        const lineEnd = findLineEnd(text);
+        const gap = `${lineEnd}${table.isInQuote ? '>' : ''}${lineEnd}`;
+        const lines = text.slice(from, to);
+        const start = isUp ? top : bottom - (top - from) + gap.length;
+        return {
+            edits: isUp ? [{ from: top, to: top, text: `${lines}${gap}` }, { from: bottom, to, text: '' }] : [{ from, to: top, text: '' }, { from: bottom, to: bottom, text: `${gap}${lines}` }],
+            selections: selections.map(({ anchor, active }) => ({ anchor: document.offsetAt(anchor) - from + start, active: document.offsetAt(active) - from + start })),
+            isOwnStep: true,
+        };
+    };
+
+    const insertText = async ({ text, otherwise }: { text: string; otherwise: string }) => {
+        // After a pipe that starts a cell, the row shows as it is written while the user goes on typing it.
+        const isDone = await perform((source, selections, tables) => (text === '|' && selections.some(({ active, activePlace }) => activePlace && canStartCell(activePlace, active)) ? undefined : planText(source, selections, tables, ({ activePlace }) => (activePlace ? text : otherwise))));
+        if (!isDone) await vscode.commands.executeCommand('type', { text: otherwise });
+    };
+
+    const deleteText = async ({ to }: { to: Exclude<Move, 'up' | 'down'> }) => {
+        const isForward = to === 'right' || to === 'wordRight' || to === 'end';
+        const editor = vscode.window.activeTextEditor;
+        const tablesInFront = editor && !target ? findDrawnTables(editor) : [];
+        const held = editor?.selections.length === 1 && editor.selection.isEmpty ? findHeldTable(editor.document.getText(), tablesInFront, editor.document.offsetAt(editor.selection.active), isForward) : undefined;
+        // Without the line break next to a table, the text below would be a row of it, or the text above a part of its header. Backspace goes into the table instead.
+        if (held) {
+            const { to: end } = held.rows.flatMap(({ cells }) => cells).at(-1)!;
+            return isForward ? undefined : aimAt(editor!, editor!.document.getText(), tablesInFront, { edits: [], selections: [{ anchor: end, active: end }], isOwnStep: true });
+        }
+        const isInStep = !target;
+        const isDone = await perform((text, selections, tables) => {
+            const [{ active, activePlace, isSpanning, from: start, to: end }] = selections;
+            const run = lastDelete?.active === active && lastDelete.text === text ? lastDelete : undefined;
+            let emptied: Span | undefined;
+            let plan: Plan | undefined;
+            // VS Code knows whether it put in the second bracket of a pair by itself.
+            if (to === 'left' && isInStep && selections.every(({ from, to: last }) => from === last && /^(\(\)|\[\]|\{\}|""|''|``)$/.test(text.slice(from - 1, from + 1)))) return undefined;
+            if (selections.length === 1 && activePlace) {
+                const { table, row, column, cell } = activePlace;
+                // A second press takes away the rows that the first one emptied. So does one at the very start of a row without text. The header stays, unless the whole table goes.
+                const isEmpty = !isForward && row > 0 && column === 0 && start === end && active <= cell.from && /^[\s>|]*$/.test(table.rows[row].lines[0]);
+                const rows = run?.isNewRow && isForward ? undefined : run?.rows ?? (isEmpty ? { from: row, to: row } : undefined);
+                if (rows) plan = planRemoval(text, table, rows, column);
+                else if (isSpanning) {
+                    const covered = table.rows.flatMap(({ cells }, index) => (cells.length > 0 && start <= cells[0].from && end >= cells.at(-1)!.to ? [index] : []));
+                    const body = covered.length === table.rows.length ? covered : covered.filter((index) => index > 0);
+                    if (body.length > 0) emptied = { from: body[0], to: body.at(-1)! };
+                }
+            }
+            plan ??= planChanges(selections, ({ from, to: last, activePlace: place, isSpanning: isWide }) => {
+                if (isWide) return fitEdit(text, tables, { from, to: last, text: '' });
+                // Outside of a table a step can cross the end of a line.
+                const line = place?.cell ?? { from: Math.max(0, text.lastIndexOf('\n', from - 1) - 1), to: text.indexOf('\n', from) + 1 || text.length };
+                const span = isForward ? { from, to: Math.max(line.to, from) } : { from: Math.min(line.from, from), to: from };
+                // At the edge of the text of a cell there is nothing of the cell left to delete, and the pipe stays.
+                const reach = from < last ? last : to === 'start' ? span.from : to === 'end' ? span.to : span.from === span.to ? from : stepInText(text, span, from, isForward, to.startsWith('word'));
+                return fitEdit(text, tables, { from: Math.min(from, reach), to: Math.max(from, reach), text: '' });
+            });
+            lastDelete = { text: applyEdits(text, plan.edits), active: plan.selections[0].active, rows: emptied };
+            // Undo brings back a new row that was taken away again.
+            return { ...plan, isOwnStep: !run || Boolean(run.isNewRow) };
+        });
+        if (!isDone) await vscode.commands.executeCommand({ left: 'deleteLeft', right: 'deleteRight', wordLeft: 'deleteWordLeft', wordRight: 'deleteWordRight', start: 'deleteAllLeft', end: 'deleteAllRight' }[to]);
+    };
+
+    const copy = async () => {
+        await arrival;
+        readCopied();
+        await vscode.commands.executeCommand('editor.action.clipboardCopyAction');
+    };
+
+    // Remembers the cells that a selection goes through, because the text in the clipboard does not tell a cell from a text with a pipe in it.
+    const readCopied = () => {
+        const editor = vscode.window.activeTextEditor;
+        const [selection, ...others] = (editor && readSelections(editor, findDrawnTables(editor))) ?? [];
+        copied = undefined;
+        if (!selection?.isSpanning || others.length > 0 || !selection.anchorPlace || selection.anchorPlace.table !== selection.activePlace?.table) return;
+        const { from, to, anchorPlace: { table } } = selection;
+        const text = editor!.document.getText();
+        const cells = table.rows.flatMap((row, i) => row.cells.flatMap((cell, column) => {
+            const part = { from: Math.max(from, cell.from), to: Math.min(to, cell.to) };
+            return from > cell.room.to || to < cell.room.from ? [] : [{ row: i, column, text: text.slice(part.from, Math.max(part.from, part.to)), isWhole: from <= cell.from && to >= cell.to }];
+        }));
+        copied = { text: text.slice(from, to), cells };
+    };
+
+    const cut = async () => {
+        await arrival;
+        const editor = vscode.window.activeTextEditor;
+        const selections = editor && readSelections(editor, findDrawnTables(editor));
+        // A selection in one cell has no pipe in it, so VS Code can cut it. For a cursor that selects nothing it cuts the whole line, which takes a row out of the table, but the table is none without its header.
+        if (selections?.some(({ from, to, activePlace }) => from === to && activePlace?.row === 0)) return;
+        if (!editor || !selections?.some(({ isSpanning }) => isSpanning)) return vscode.commands.executeCommand('editor.action.clipboardCutAction');
+        readCopied();
+        await vscode.env.clipboard.writeText(editor.selections.map((selection) => editor.document.getText(selection)).join(editor.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n'));
+        await perform((text, held, tables) => ({ ...planText(text, held, tables, () => ''), isOwnStep: true }));
+    };
+
+    const paste = async () => {
+        await arrival;
+        const pasted = contexts.get('inMarkdownTable') ? await vscode.env.clipboard.readText() : '';
+        const isDone = pasted !== '' && await perform((text, selections, tables) => {
+            // VS Code pastes what fits in a cell as it is, and it knows how to paste a picture or a link.
+            const isPlain = !selections.some(({ isSpanning }) => isSpanning) && !/[\n|\t]/.test(pasted);
+            return isPlain ? undefined : { ...planPaste(text, selections, tables, pasted), isOwnStep: true };
+        });
+        if (!isDone) await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
+    };
+
+    // What comes from a table goes into the cells, and anything else into one cell. A line break or a pipe would break the row apart there.
+    const planPaste = (text: string, selections: CellSelection[], tables: Table[], pasted: string): Plan => {
+        const plan = selections.length === 1 && selections[0].activePlace ? (copied?.text === pasted ? undefined : planRows(text, selections[0], pasted)) ?? planCells(text, tables, selections[0], pasted) : undefined;
+        if (plan) return plan;
+        // As many lines as there are cursors go one to each.
+        const lines = pasted.replace(/\r?\n$/, '').split(/\r?\n/);
+        const order = [...selections].sort((a, b) => a.from - b.from);
+        return planText(text, selections, tables, (selection) => (lines.length === selections.length ? lines[order.indexOf(selection)] : pasted.replace(/\r?\n/g, findLineEnd(text))));
+    };
+
+    // Lines that start with a pipe are rows, as VS Code cuts or copies one for a cursor that selects nothing. They go in above the row of the cursor, and below the header. A row without text makes way for them.
+    const planRows = (text: string, { from, to, active, activePlace }: CellSelection, pasted: string): Plan | undefined => {
+        if (from !== to || !activePlace) return undefined;
+        const { table, row } = activePlace;
+        const lines = readRows(table, pasted);
+        if (!lines) return undefined;
+        const { from: start, to: end, cells } = table.rows[row];
+        const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+        const prefix = readPrefix(text.slice(lineStart, start + 1));
+        const rows = lines.map((line) => `${prefix}${text[start] === '|' && !line.startsWith('|') ? '| ' : ''}${line}`).join(findLineEnd(text));
+        if (row === 0) return { edits: [{ from: end, to: end, text: `${findLineEnd(text)}${rows}` }], selections: [{ anchor: active, active }] };
+        const isEmpty = cells.every((cell) => cell.from === cell.to);
+        const shifted = isEmpty ? lineStart + rows.length : active + rows.length + findLineEnd(text).length;
+        return { edits: [{ from: lineStart, to: isEmpty ? end : lineStart, text: isEmpty ? rows : `${rows}${findLineEnd(text)}` }], selections: [{ anchor: shifted, active: shifted }] };
+    };
+
+    // The lines of a pasted text that are rows of a table.
+    const readRows = ({ alignments }: Table, pasted: string): string[] | undefined => {
+        const lines = pasted.trimEnd().split(/\r?\n/);
+        // A text with pipes of its own can look like a row, and so can a line that does not start with a pipe. Such a line has as many cells as the table.
+        const isRow = (line: string) => {
+            const isPiped = /^[ \t>]*\|/.test(line);
+            return line.includes('|') && (splitRow(line).length === alignments.length ? isPiped || (pasted.endsWith('\n') && !line.includes('\t')) : isPiped && /[^\s>|]/.test(line) && (pasted.endsWith('\n') || lines.length > 1));
+        };
+        if (!lines.every(isRow)) return undefined;
+        // The line of dashes of a whole table stays out.
+        return lines.filter((line, i) => i !== 1 || !/^[\s>|]*(:?-{3,}:?|:-+:?|-+:)\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(line)).map((line) => line.slice(readPrefix(line).length).trimEnd());
+    };
+
+    // Cells that were copied from a table or from a spreadsheet go into the cells from the one with the cursor on, and the table gets the rows and the columns that are missing. What was only a part of a cell goes in next to the text that is there.
+    const planCells = (text: string, tables: Table[], selection: CellSelection, pasted: string): Plan | undefined => {
+        const isCopied = copied?.text === pasted;
+        const { table, row, column } = findCell(tables, selection.from) ?? selection.activePlace!;
+        // Rows take the place of several selected cells.
+        const pastedRows = selection.isSpanning && !isCopied ? readRows(table, pasted)?.map(splitRow) : undefined;
+        const cells = isCopied ? copied!.cells.filter((cell) => cell.isWhole || cell.text !== '') : (pastedRows ?? readSheet(pasted)?.map((line) => line.map((cell) => writeCellText(cell))))?.flatMap((line, i) => line.map((cell, at) => ({ row: i, column: at, text: cell, isWhole: true })));
+        if (!cells || cells.length === 0) return undefined;
+        const { alignments, rows } = table;
+        const left = Math.min(...cells.map((cell) => cell.column));
+        // The cells of a whole row, or of several rows that were not copied as a block, stay in their columns.
+        const isShifted = (!isCopied && !pastedRows) || (cells.every((cell) => cell.row === cells[0].row) && cells.length < alignments.length);
+        const shift = isShifted ? column - left : 0;
+        const wanted = cells.map((cell) => ({ ...cell, row: cell.row - cells[0].row + row, column: cell.column + shift }));
+        const last = wanted.at(-1)!;
+        const width = Math.max(alignments.length, ...wanted.map((cell) => cell.column + 1));
+        const readText = (i: number, at: number) => wanted.find((cell) => cell.row === i && cell.column === at)?.text ?? '';
+        const { from, to } = selection;
+        let cursor = 0;
+        const edits = rows.flatMap((source, i) => {
+            const { from: start, to: end, cells: old } = source;
+            // An empty cell without a pipe on its outside would be none.
+            const write = (span: Span, written: string) => [written ? guardPipe(text, { ...span, text: written }) : { ...span, text: keepCell(text, source, span).text }];
+            const inCells = old.flatMap((cell, at): Edit[] => {
+                const found = wanted.find((other) => other.row === i && other.column === at);
+                const covered = { from: Math.max(from, cell.from), to: Math.max(from, Math.min(to, cell.to)) };
+                const isCovered = from <= cell.room.to && to >= cell.room.from;
+                if (!found) return isCovered && from < to ? write(covered, '') : [];
+                const span = found.isWhole ? { from: cell.from, to: cell.to } : isCovered ? covered : { from: cell.from, to: cell.from };
+                if (found === last) cursor = span.from - cell.from + found.text.length;
+                return write(span, found.text);
+            });
+            const needed = Math.max(width > alignments.length ? width : 0, ...wanted.map((cell) => (cell.row === i ? cell.column + 1 : 0)));
+            if (needed <= old.length) return inCells;
+            if (i === last.row && last.column >= old.length) cursor = last.text.length;
+            const addCells = (at: number, readCell: (column: number) => string): Edit => ({ from: at, to: at, text: `${text[at - 1] === '|' ? '' : ' |'}${Array.from({ length: needed - old.length }, (_value, k) => ` ${readCell(old.length + k)} |`).join('')}` });
+            // The header has the line of dashes below it.
+            return [...inCells, ...(i === 0 ? [addCells(start + /^[^\r\n]*/.exec(text.slice(start))![0].trimEnd().length, (at) => readText(0, at)), addCells(end, () => '---')] : [addCells(end, (at) => readText(i, at))])];
+        });
+        const end = table.to;
+        const lineAbove = text.slice(text.lastIndexOf('\n', end - 1) + 1, end);
+        const added = Array.from({ length: Math.max(0, last.row - rows.length + 1) }, (_value, i) => `${findLineEnd(text)}${readPrefix(lineAbove)}| ${Array.from({ length: width }, (_cell, at) => readText(rows.length + i, at)).join(' | ')} |`).join('');
+        if (last.row >= rows.length) cursor = last.text.length;
+        const all = [...edits, ...(added ? [{ from: end, to: end, text: added }] : [])];
+        const result = applyEdits(text, all);
+        const cell = listTables(collectMarkup(result)).find((other) => other.rows[0].from === rows[0].from)?.rows[last.row]?.cells[last.column];
+        const active = cell ? Math.min(cell.from + cursor, cell.to) : selection.from;
+        return { edits: all, selections: [{ anchor: active, active }] };
+    };
+
+    // Cursor Undo goes back through the places where the cursor was. From one between the cells, the cursor went on into a cell, and it would do so again, so that place is passed over.
+    const undoCursor = async () => {
+        await arrival;
+        const editor = vscode.window.activeTextEditor;
+        isGoingBack = true;
+        for (let step = 0; editor && step < 20; step++) {
+            const { selections } = editor;
+            await vscode.commands.executeCommand('cursorUndo');
+            if (editor.selections === selections || !snapSelections(editor)) break;
+        }
+        isGoingBack = false;
+        refresh();
+    };
+
+    // Shows the table that the cursor is in as it is written, pipes and dashes included, until the cursor leaves it. That is the way to add or take away a column, or to change which way one is aligned.
+    const editAsSource = () => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || editor.document.languageId !== 'markdown') return;
+        const { document } = editor;
+        const lines = listTables(parseDocument(document)).map((table) => findLines(document, table)).find(({ from, to }) => from <= editor.selection.active.line && editor.selection.active.line <= to);
+        sourceLines = sourceLines?.document === document || !lines ? undefined : { document, lines };
+        redraw();
+        refresh();
+    };
+
+    const moveSourceLines = ({ document, contentChanges }: vscode.TextDocumentChangeEvent) => {
+        if (sourceLines?.document !== document) return;
+        // Every change says where it was in the text before all of them.
+        const { lines } = sourceLines;
+        let [from, to] = [lines.from, lines.to];
+        for (const { range, text } of contentChanges) {
+            const added = text.split('\n').length - 1 - (range.end.line - range.start.line);
+            if (range.end.line < lines.from) from += added;
+            if (range.start.line <= lines.to) to += added;
+        }
+        sourceLines = { document, lines: { from, to } };
+    };
+
+    // A table that the user types by hand is one as soon as its line of dashes is valid, with the cursor still in that line. A row typed below a table starts with a pipe that is in no cell. Drawn at once, such a table would take the cursor away from where the user types, so it shows as it is written until the cursor leaves it.
+    const keepTypedSource = ({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent) => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || editor.document !== document || reason !== undefined || contentChanges.length !== 1) return;
+        const [{ range, rangeOffset, text }] = contentChanges;
+        // The selection is still the one from before the edit, and an edit by anyone else is rarely on its line. A key puts in a character, or a pair of brackets.
+        if (text.length > 2 || text.includes('\n') || !range.isSingleLine || range.start.line !== editor.selection.active.line) return;
+        const tables = findDrawnTables(editor);
+        const table = tables.find((candidate) => {
+            const lines = findLines(document, candidate);
+            return lines.from <= range.start.line && range.start.line <= lines.to;
+        });
+        if (!table || (findCell([table], rangeOffset + text.length) && listTables(parseDocument(document)).length <= tableCount)) return;
+        sourceLines = { document, lines: findLines(document, table) };
+    };
+
+    // A cursor on a table but not in a cell would be on a pipe or in the line of dashes, which the drawn table has no place for. It goes to a cell.
+    const snapSelections = (editor: vscode.TextEditor, kind?: vscode.TextEditorSelectionChangeKind): Ends[] | undefined => {
+        const tables = findDrawnTables(editor);
+        if (tables.length === 0) return undefined;
+        const { document } = editor;
+        const text = document.getText();
+        const spans = tables.map((table) => ({ table, lines: findLines(document, table), ...findEdges(text, table) }));
+        const isClick = kind === vscode.TextEditorSelectionChangeKind.Mouse;
+        const again = redone?.document === document && redone.version === document.version && reached?.document === document ? reached.selections.get(text) : undefined;
+        if (again) {
+            redone = undefined;
+            return again;
+        }
+        const previous = lastActives?.document === document && lastActives.version === document.version && lastActives.offsets.length === editor.selections.length ? lastActives.offsets : undefined;
+        const findTable = ({ line }: vscode.Position) => spans.find(({ lines }) => lines.from <= line && line <= lines.to)?.table;
+        const snap = (position: vscode.Position, direction: -1 | 0 | 1) => {
+            const [offset, table] = [document.offsetAt(position), findTable(position)];
+            const place = table && findCell([table], offset);
+            // The mouse can put a cursor or the end of a selection behind the space next to a pipe, which is drawn nowhere, and so can a key that comes from outside of the cell.
+            if (place && (isClick || (kind === vscode.TextEditorSelectionChangeKind.Keyboard && previous?.every((from) => findCell([table], from)?.cell !== place.cell)))) return Math.min(offset, findPadding(place.cell));
+            return !table || place ? offset : snapCursor(table, offset, direction);
+        };
+        const snapped = editor.selections.map((selection, i) => {
+            const { start, end, active } = selection;
+            const cameFrom = previous && document.positionAt(previous[i]);
+            if (selection.isEmpty) {
+                const entered = cameFrom && kind === vscode.TextEditorSelectionChangeKind.Keyboard && cameFrom.line !== active.line ? findEnteredPlace(document, tables, previous![i], active) : undefined;
+                if (entered !== undefined) return { anchor: entered, active: entered };
+                // A cursor that a key was moving along its line goes on to the next cell that way.
+                const offset = snap(active, !isClick && cameFrom?.line === active.line ? Math.sign(active.character - cameFrom.character) as -1 | 0 | 1 : 0);
+                return { anchor: offset, active: offset };
+            }
+            const [first, last] = [document.offsetAt(start), document.offsetAt(end)];
+            const isToLineStart = end.character === 0 && end.line > start.line;
+            // A third click selects the whole line, pipes included. In a table it selects the text of the cell that the click was in.
+            const clicked = isClick && cameFrom?.line === start.line && start.character === 0 && (isToLineStart ? end.line === start.line + 1 : end.isEqual(document.lineAt(end.line).range.end)) ? findCell(tables, previous![i])?.cell : undefined;
+            if (clicked) return { anchor: clicked.from, active: clicked.to };
+            // A selection that ends at the start of a line ends after the line above. At the first line of a table it has nothing of the table in it.
+            const isInTable = isToLineStart && findTable(end) !== undefined && findTable(end.translate(-1)) === findTable(end);
+            // A whole table keeps its outer pipes, so that it can be copied and deleted.
+            const isWhole = (position: vscode.Position) => spans.some(({ table, top, bottom }) => table === findTable(position) && first <= top && last >= bottom);
+            const from = isWhole(start) ? first : snap(start, 1);
+            const to = isWhole(end) || (isToLineStart && !isInTable) ? last : snap(isInTable ? document.lineAt(end.line - 1).range.end : end, -1);
+            // Between two cells there is nothing to select, but a search can find a pipe there, and goes on from what is selected.
+            if (from > to && kind !== vscode.TextEditorSelectionChangeKind.Keyboard && !isClick) return { anchor: document.offsetAt(selection.anchor), active: document.offsetAt(active) };
+            if (from > to) return selection.isReversed ? { anchor: from, active: from } : { anchor: to, active: to };
+            return selection.isReversed ? { anchor: to, active: from } : { anchor: from, active: to };
+        });
+        return snapped.some(({ anchor, active }, i) => anchor !== document.offsetAt(editor.selections[i].anchor) || active !== document.offsetAt(editor.selections[i].active)) ? snapped : undefined;
+    };
+
+    // VS Code counts the columns of the source when it moves a cursor to another line, and the drawn cells are elsewhere. So a cursor that comes into a table goes to the cell that is drawn below or above it, and Page Up and Page Down keep the column.
+    const findEnteredPlace = (document: vscode.TextDocument, tables: Table[], previous: number, active: vscode.Position): number | undefined => {
+        const text = document.getText();
+        const table = tables.find((candidate) => {
+            const { from, to } = findLines(document, candidate);
+            return from <= active.line && active.line <= to;
+        });
+        const row = table?.rows.findIndex(({ to }) => document.offsetAt(active) <= to) ?? -1;
+        if (!table || row < 0) return undefined;
+        const place = findCell([table], previous);
+        if (place) return findGoal(text, table, row, readGoal(text, place, previous));
+        const isFromBelow = document.positionAt(previous).line > active.line;
+        // A step to the left from the start of a line also comes from below, to the end of the last row.
+        if (isFromBelow && active.character === document.lineAt(active.line).text.length) return undefined;
+        // From below, the cursor comes to the last of the lines that a long row wraps to, so it counts from the start of that one.
+        const x = isFromBelow ? Math.min(active.character, lastColumn) : active.character;
+        return findGoal(text, table, row, findColumnGoal(text, table, x - readPrefix(table.rows[0].lines[0]).length));
+    };
+
+    // VS Code changes a table like any other text when a key or a menu has no command of its own here: when the user types over several cells, drops text, picks Paste from a menu, or deletes the line break next to a table. What it did is done again in a way that leaves the tables whole.
+    const repairTables = ({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent, before = settled) => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || editor.document !== document || before?.document !== document || document.version !== before.version + 1 || reason !== undefined || before.tables.length === 0) return;
+        const { text, tables } = before;
+        const changes = contentChanges.map(({ rangeOffset: from, rangeLength, text: written }) => ({ from, to: from + rangeLength, text: written })).sort((a, b) => a.from - b.from);
+        // Another extension can change the file anywhere. What the user does is at a cursor.
+        const isAtCursor = ({ from, to }: Span) => before.selections.some((selection) => from <= selection.to && to >= selection.from);
+        const isDropped = changes.length === 2 && changes.filter((change) => change.text === '').length === 1 && changes.some(({ from, to, text: written }) => written === '' && before.selections.some((selection) => from < to && selection.from === from && selection.to === to));
+        if (!isDropped && !changes.every(isAtCursor)) return;
+        const isLines = changes.every((change) => isWholeLines(text, change));
+        const [change] = changes;
+        const [place, lastPlace] = [findCell(tables, change.from), findCell(tables, change.to)];
+        // A suggestion can complete the row and write others below it. Any other text with a line break or a pipe in it was pasted.
+        const isLoose = (part: Edit) => {
+            const start = findCell(tables, part.from);
+            return start !== undefined && start.cell === findCell(tables, part.to)?.cell && !isDropped && part.text.length > 1 && (!/[\n|]/.test(part.text) || isCompletion(text, start, part));
+        };
+        const isPasted = changes.length === 1 && change.text.length > 1 && /[\t\n|]/.test(change.text) && !isLines && (place ?? lastPlace) !== undefined && !isLoose(change);
+        const fits = changes.map((part) => (
+            isLines ? { edits: [part], cursor: part.text.length }
+                : isLoose(part) ? { edits: [guardPipe(text, part)], cursor: part.text.length }
+                    : fitEdit(text, tables, part)
+        ));
+        const plan = isPasted
+            ? planPaste(text, [{ ...change, anchor: change.from, active: change.to, anchorPlace: place, activePlace: lastPlace, isSpanning: place?.cell !== lastPlace?.cell }], tables, change.text)
+            : planChanges(changes, (part) => fits[changes.indexOf(part)]);
+        if (separateTables(text, tables, plan.edits).length === 0 && applyEdits(text, plan.edits) === document.getText()) return;
+        if (halves?.document !== document) halves = { document, texts: [] };
+        halves.texts = [...halves.texts.slice(-20), document.getText()];
+        // What was dropped stays selected, and a block of lines has one cursor however many edits move it.
+        const selections = isDropped ? plan.selections.flatMap(({ active }, i) => (changes[i].text === '' ? [] : [{ anchor: active - fits[i].cursor, active }])) : plan.selections.slice(0, before.selections.length);
+        void aimAt(editor, text, tables, { edits: plan.edits, selections });
+        // VS Code tells of a change before it tells where the cursor went.
+        moveLandings(contentChanges);
+    };
+
+    const updateContext = () => {
+        const editor = vscode.window.activeTextEditor;
+        const tables = editor ? findDrawnTables(editor) : [];
+        const selections = editor && readSelections(editor, tables);
+        const text = editor?.document.getText() ?? '';
+        settled = editor && { document: editor.document, version: editor.document.version, text, tables, selections: editor.selections.map(({ start, end }) => ({ from: editor.document.offsetAt(start), to: editor.document.offsetAt(end) })) };
+        const lines = editor?.selections.length === 1 ? findWholeLines(editor.selection) : undefined;
+        const isNextToTable = lines && tables.some((table) => {
+            const { from, to } = findLines(editor!.document, table);
+            return (lines.from > to && lines.from <= to + 2) || (lines.to < from && lines.to >= from - 2);
+        });
+        for (const [name, isOn] of Object.entries({ inMarkdownTable: Boolean(selections), nextToMarkdownTable: Boolean(isNextToTable) })) {
+            if ((contexts.get(name) ?? false) === isOn) continue;
+            contexts.set(name, isOn);
+            void vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, isOn);
+        }
+    };
+
+    const refresh = (kind?: vscode.TextEditorSelectionChangeKind) => {
+        if (target || isGoingBack) return;
+        const editor = vscode.window.activeTextEditor;
+        const line = editor?.selection.active.line;
+        // The line below the table belongs to it while the user types a new row there, but not the next one.
+        const end = (editor && findSourceTables(editor).map((table) => findLines(editor.document, table).to + 1).at(-1)) ?? -1;
+        if (sourceLines && (line === undefined || line < sourceLines.lines.from || line > Math.min(sourceLines.lines.to, end))) {
+            sourceLines = undefined;
+            redraw();
+        }
+        const snapped = editor && snapSelections(editor, kind);
+        if (snapped) {
+            editor.selections = snapped.map(({ anchor, active }) => new vscode.Selection(editor.document.positionAt(anchor), editor.document.positionAt(active)));
+            // A click on a row that is partly scrolled out of view can land between the cells, because the lines out of view take no clicks. With the whole row in view, the next click lands where it should.
+            if (kind === vscode.TextEditorSelectionChangeKind.Mouse && snapped.length === 1 && snapped[0].anchor === snapped[0].active) revealCursor(editor);
+        }
+        updateContext();
+        // VS Code scrolls sideways to a typed letter before the table is drawn with it.
+        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable') && vscode.workspace.getConfiguration('editor', editor.document).get('wordWrap') === 'off') editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active));
+        tableCount = editor?.document.languageId === 'markdown' ? listTables(parseDocument(editor.document)).length : 0;
+        if (goals && editor?.selections.map(({ active }) => editor.document.offsetAt(active)).join() !== goals.actives.join()) goals = undefined;
+        const { active } = editor?.selection ?? {};
+        // A short line on the way does not change the column that a cursor goes up or down in.
+        if (active && !(kind === vscode.TextEditorSelectionChangeKind.Keyboard && active.line !== lastLine && active.character <= lastColumn)) lastColumn = active.character;
+        lastLine = active?.line;
+        lastActives = editor && { document: editor.document, version: editor.document.version, offsets: editor.selections.map(({ active }) => editor.document.offsetAt(active)) };
+    };
+
+    const commands = { move: moveCursor, goToCell, addCursor, addRow, changeRows, insert: insertText, delete: deleteText, copy, cut, paste, undoCursor, editAsSource };
+    const listeners = [
+        ...Object.entries(commands).map(([name, run]) => vscode.commands.registerCommand(`ideCustomizations.markdownTable.${name}`, run)),
+        vscode.window.onDidChangeTextEditorSelection(async ({ textEditor, kind }) => {
+            if (textEditor !== vscode.window.activeTextEditor) return;
+            const count = ++selectionCount;
+            // A snippet puts the cursor behind it and then into its first gap. An answer to the first move would undo the second.
+            if (kind === undefined) await vscode.commands.executeCommand('setContext', 'ideCustomizations.inMarkdownTable', Boolean(contexts.get('inMarkdownTable')));
+            if (count === selectionCount) refresh(kind);
+        }),
+        vscode.window.onDidChangeActiveTextEditor(() => refresh()),
+        // The language of a file that is open can change.
+        vscode.workspace.onDidOpenTextDocument(({ languageId }) => languageId === 'markdown' && refresh()),
+        vscode.workspace.onDidChangeTextDocument((event) => {
+            const { document, contentChanges, reason } = event;
+            if (document.languageId !== 'markdown') return;
+            if (reason === vscode.TextDocumentChangeReason.Redo) redone = { document, version: document.version };
+            moveSourceLines(event);
+            // A save tells of a change too, but of none in the text.
+            const isText = contentChanges.length > 0;
+            if (isText && target) followTyping(event);
+            else if (isText) {
+                keepTypedSource(event);
+                if (document.isDirty) repairTables(event);
+            } else if (unsure?.event.document === document && document.isDirty && !target) repairTables(unsure.event, unsure.before);
+            unsure = isText && !target && !document.isDirty ? { event, before: settled } : undefined;
+            if (!isText) return;
+            if (reason !== undefined && halves?.document === document && halves.texts.includes(document.getText())) void vscode.commands.executeCommand(reason === vscode.TextDocumentChangeReason.Undo ? 'undo' : 'redo');
+            if (document !== vscode.window.activeTextEditor?.document) return;
+            // The cursor follows an edit in a moment of its own. An edit that moves no cursor can still change what is next to it, or take away the line above a table that the cursor was in.
+            pendingContext ??= setImmediate(() => {
+                pendingContext = undefined;
+                // VS Code does not tell of cursors that stay where they are.
+                if (redone?.document === document && redone.version === document.version) refresh();
+                else if (!target) updateContext();
+            });
+            if (contentChanges.every(({ range, text }) => range.isSingleLine && !text.includes('\n'))) return;
+            clearTimeout(settleTimer);
+            settleTimer = setTimeout(refresh, 50);
+        }),
+    ];
+    refresh();
+    return {
+        findSourceTables,
+        refresh: () => refresh(),
+        dispose: () => {
+            vscode.Disposable.from(...listeners).dispose();
+            clearTimeout(settleTimer);
+            clearImmediate(pendingContext);
+            for (const name of contexts.keys()) void vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, false);
+        },
+    };
+}
+
+// The lines of a selection. One that ends at the start of a line has nothing of that line.
+function findWholeLines({ start, end }: vscode.Selection): Span {
+    return { from: start.line, to: end.character === 0 && end.line > start.line ? end.line - 1 : end.line };
+}
+
+// The one edit that turns a text into another one.
+function findDifference(text: string, wanted: string): Edit {
+    let from = 0;
+    while (from < Math.min(text.length, wanted.length) && text[from] === wanted[from]) from++;
+    let rest = 0;
+    while (rest < Math.min(text.length, wanted.length) - from && text[text.length - 1 - rest] === wanted[wanted.length - 1 - rest]) rest++;
+    // An edit can start or end neither in the middle of an emoji nor in the middle of a Windows line end.
+    if (/[\uD800-\uDBFF\r]/.test(text[from - 1])) from--;
+    if (/[\uDC00-\uDFFF\n]/.test(text[text.length - rest]) && rest > 0) rest--;
+    return { from, to: text.length - rest, text: wanted.slice(from, wanted.length - rest) };
+}
+
+// A plan that is made from the first stretch of the file to the last. For each one comes what to change, and where in the first changed text the cursor goes. Where nothing comes, the cursors stay as they are.
+function planChanges<T extends Span & Partial<Ends>>(spans: T[], change: (span: T) => { edits: Edit[]; cursor: number } | undefined): Plan {
+    const plan: Plan = { edits: [], selections: [] };
+    let shift = 0;
+    let end = 0;
+    for (const [i, span] of [...spans.entries()].sort(([, a], [, b]) => a.from - b.from)) {
+        const changed = change(span);
+        if (!changed) {
+            plan.selections[i] = { anchor: (span.anchor ?? span.from) + shift, active: (span.active ?? span.to) + shift };
+            continue;
+        }
+        // Two cursors in one word can take out the same letters.
+        const edits = changed.edits.map(({ from, to, text }) => ({ from: Math.max(from, end), to: Math.max(to, end), text }));
+        const active = edits[0].from + shift + changed.cursor;
+        plan.edits.push(...edits);
+        plan.selections[i] = { anchor: active, active };
+        shift += edits.reduce((sum, { from, to, text }) => sum + text.length - (to - from), 0);
+        end = edits.at(-1)!.to;
+    }
+    return plan;
+}
+
+// Puts a text in place of every selection, with the cursor behind it or after its first letters.
+function planText(text: string, selections: CellSelection[], tables: Table[], write: (selection: CellSelection) => string | undefined, cursor = Infinity): Plan {
+    return planChanges(selections, (selection) => {
+        const written = write(selection);
+        if (written === undefined) return undefined;
+        const fit = fitEdit(text, tables, { from: selection.from, to: selection.to, text: written });
+        return { ...fit, cursor: Math.min(cursor, fit.cursor) };
+    });
+}
+
+// Takes whole rows out of a table, and puts the cursor into the row above them: into the column it was in, or behind the last cell when it was in the first one.
+function planRemoval(text: string, table: Table, rows: Span, column = 0): Plan {
+    const [top, bottom] = [text.lastIndexOf('\n', table.rows[rows.from].from - 1) + 1, table.rows[rows.to].to];
+    const below = text.indexOf('\n', bottom) + 1;
+    // The last line of the file has no line break after it to take along, so the one in front of the rows goes.
+    const edit = below > 0 ? { from: top, to: below, text: '' } : { from: text.slice(0, top).replace(/\r?\n$/, '').length, to: text.length, text: '' };
+    const cells = table.rows.slice(0, rows.from).filter((row) => row.cells.length > 0).at(-1)?.cells ?? [];
+    const above = ((column > 0 && cells[column]) || cells.at(-1))?.to ?? (rows.from > 0 ? table.rows[0].from : edit.from);
+    return { edits: [edit], selections: [{ anchor: above, active: above }] };
+}
+
+// The row past the end of a table that a place in the line right above or below it counts as, when the table is further that way.
+function findRowBeside(text: string, table: Table, offset: number, isForward: boolean): number | undefined {
+    const { top, bottom } = findEdges(text, table);
+    const [from, to] = isForward ? [offset, top] : [bottom, offset];
+    return from < to && text.slice(from, to).split('\n').length === 2 ? (isForward ? -1 : table.rows.length) : undefined;
+}
+
+// Whether a text that goes into a cell completes its row, and perhaps adds others below it, as a suggestion does.
+function isCompletion(text: string, { table, row, column }: CellPlace, { to, text: written }: Edit): boolean {
+    const [first, ...others] = written.split(/\r?\n/);
+    const rest = /^[^\r\n]*/.exec(text.slice(to))![0];
+    const isPiped = /^[\s>]*\|/.test(table.rows[0].lines[0]);
+    return /^\s*\|?\s*$/.test(rest) && column + splitRow(`|${first}${others.length > 0 ? '' : rest}`).length <= table.alignments.length && others.every((line) => (isPiped ? /^[\s>]*\|/.test(line) : line.includes('|')));
+}

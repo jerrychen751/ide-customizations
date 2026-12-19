@@ -21,20 +21,27 @@ export type MarkupKind =
     | 'codeBlockBottom'
     | 'codeLanguage'
     | 'formula'
+    | 'formulaLine'
     | 'bullet'
     | 'orderedMark'
     | 'openTask'
     | 'doneTask'
     | 'doneTaskText'
     | 'quoteBar'
+    | 'quoteLine'
+    | 'quoteStart'
     | 'quoteText'
     | 'quoteCode'
     | 'rule'
+    | 'quotedRule'
     | 'image'
     | 'imageBlock'
     | 'tableRow'
+    | 'lineBreak'
     | 'frontmatter'
-    | 'hidden';
+    | 'hidden'
+    | 'hiddenStart'
+    | 'hiddenRest';
 
 export interface CodeBlock {
     language: string;
@@ -44,13 +51,14 @@ export interface CodeBlock {
 
 export interface TableCell extends Span {
     inside: Markup[];
+    // Where the cursor can be: in the text of the cell, in any spaces in front of it past the one next to the pipe, and in all the spaces behind it, because a space that the user types at the end of the text can be the one next to the pipe.
+    room: Span;
 }
 
 interface TableRow extends Span {
     // The whole lines the row takes in the file. The first row takes two, because the line of dashes belongs to it.
     lines: string[];
-    // Undefined where the row has nothing between two pipes.
-    cells: (TableCell | undefined)[];
+    cells: TableCell[];
 }
 
 export interface Table extends Span {
@@ -81,6 +89,7 @@ export function collectMarkup(source: string): Markup[] {
     const found: Markup[] = [];
     let table: { inside: Markup[] } | undefined;
     let quoteEnd = 0;
+    let quoteLine: Markup | undefined;
     let heading: { level: number; to: number } | undefined;
 
     const add = (kind: MarkupKind, { from, to }: Span, extra?: Partial<Markup>) => {
@@ -94,17 +103,33 @@ export function collectMarkup(source: string): Markup[] {
         found.push(markup);
     };
     const hide = (span: Span, source: Span) => add('hidden', span, { source });
+    // Something like dp[i][j] parses as a link to the address named j, so a name counts only where the file gives it an address. The name of a footnote has none. Of two addresses with the same name, the first one counts.
+    const addresses = new Map(Array.from(text.matchAll(/^[ \t>]*\[(?!\^)([^\]]+)\]:[ \t]*(\S*)/gm), ([, name, address]): [string, string] => [normalizeName(name), address]).reverse());
+    const findAddress = (link: SyntaxNode) => {
+        const [, close] = link.getChildren('LinkMark');
+        const label = link.getChild('LinkLabel');
+        const name = label && (text.slice(label.from + 1, label.to - 1) || text.slice(link.getChild('LinkMark')!.to, close.from));
+        const url = link.getChild('URL');
+        return (url ? text.slice(url.from, url.to) : name ? addresses.get(normalizeName(name)) : undefined)?.replace(/^<|>$/g, '');
+    };
     const hideMarks = (node: SyntaxNode, markName: string) => node.getChildren(markName).forEach((mark) => hide(mark, node));
 
-    markdownParser.parse(text).iterate({
+    // A line of dashes at the top is a rule, unless a name with a colon or a comment is below it and more dashes follow.
+    const frontmatterEnd = /^---[ \t]*\n(?:(?:#|[^\s:][^:\n]*:(?=[ \t\n]))[^]*?\n)?---(?=[ \t]*(?:\n|$))/.exec(text)?.[0].length ?? 0;
+    if (frontmatterEnd > 0) add('frontmatter', { from: 0, to: frontmatterEnd });
+
+    // With blanks in place of the frontmatter, the rest keeps its place in the file.
+    markdownParser.parse(text.slice(0, frontmatterEnd).replace(/[^\n]/g, ' ') + text.slice(frontmatterEnd)).iterate({
         enter(ref) {
             const { name, from, to } = ref;
             const node = ref.node;
             if (name.startsWith('ATXHeading') || name.startsWith('SetextHeading')) {
                 const level = Number(name.at(-1));
                 heading = { level, to };
-                add(`heading${level}` as HeadingKind, node);
                 const isUnderlined = name.startsWith('Setext');
+                // One or two dashes below a paragraph already make it a heading, but the user who types them may be starting a list.
+                const underline = isUnderlined ? node.getChild('HeaderMark') : null;
+                add(`heading${level}` as HeadingKind, node, underline && underline.to - underline.from < 3 ? { source: findLine(text, underline.from) } : {});
                 for (const mark of node.getChildren('HeaderMark')) {
                     const isOpening = mark.from === from && !isUnderlined;
                     const isClosing = !isOpening && !isUnderlined;
@@ -113,9 +138,12 @@ export function collectMarkup(source: string): Markup[] {
                 return;
             }
             switch (name) {
-                case 'Table':
+                case 'Table': {
+                    // A table draws the bar of its quote itself.
+                    if (quoteLine && quoteLine.to > from) found.splice(found.lastIndexOf(quoteLine), 1);
                     table = { inside: [] };
                     return;
+                }
                 case 'StrongEmphasis':
                     add('strong', node);
                     return hideMarks(node, 'EmphasisMark');
@@ -142,12 +170,16 @@ export function collectMarkup(source: string): Markup[] {
                     const isDisplayMath = name === 'BlockMath';
                     add('formula', node, {
                         source: node,
-                        tex: parts.map((part) => text.slice(part.from, part.to)).join('\n'),
+                        // In a quote, a formula over two lines has a > in front of the second one.
+                        tex: parts.map((part) => text.slice(part.from, part.to)).join('\n').replace(/\n[ \t>]+/g, '\n'),
                         isDisplayMath,
                         headingLevel: heading && heading.to >= to ? heading.level : undefined,
                     });
                     return;
                 }
+                case 'HTMLTag':
+                    if (table && /^<br\s*\/?>$/i.test(text.slice(from, to))) add('lineBreak', node);
+                    return;
                 case 'FencedCode':
                     return addFencedCode(node);
                 case 'CodeBlock':
@@ -161,13 +193,14 @@ export function collectMarkup(source: string): Markup[] {
                     return addQuoteText(node);
                 case 'QuoteMark':
                     add('quoteBar', node, { source: findLine(text, from) });
+                    if (!table && quoteLine?.to !== findLine(text, from).to) {
+                        quoteLine = { kind: 'quoteLine', from, to: findLine(text, from).to };
+                        found.push(quoteLine);
+                    }
                     return;
                 case 'HorizontalRule':
-                    add('rule', node, { source: node });
+                    add(from < quoteEnd ? 'quotedRule' : 'rule', node, { source: node });
                     return hide(node, node);
-                case 'Frontmatter':
-                    add('frontmatter', node);
-                    return;
             }
         },
         leave({ name, node }) {
@@ -186,44 +219,60 @@ export function collectMarkup(source: string): Markup[] {
             return isStart && isEnd ? 'center' : isEnd ? 'right' : 'left';
         });
         const rows = [...node.getChildren('TableHeader'), ...node.getChildren('TableRow')].map((row, i): TableRow => {
-            const end = i === 0 ? rule.to : row.to;
-            // The parser sees the first half of a Windows line ending as a space of the row.
-            const to = source[end - 1] === '\r' ? end - 1 : end;
+            const to = findRowEnd(i === 0 ? rule.to : row.to);
             // Cells past the last column are not part of the table.
             return { from: row.from, to, lines: source.slice(findLine(text, row.from).from, findLine(text, to).to).replaceAll('\r', '').split('\n'), cells: readCells(row, inside).slice(0, alignments.length) };
         });
         if (rows.every(({ cells }) => cells.length === 0)) return;
-        const whole: Table = { from: node.from, to: node.to, alignments, isInQuote: node.from < quoteEnd, rows };
-        for (const row of rows) add('tableRow', row, { source: { from: findLine(text, row.from).from, to: findLine(text, row.to).to }, table: whole });
+        const whole: Table = { from: node.from, to: rows.at(-1)!.to, alignments, isInQuote: node.from < quoteEnd, rows };
+        for (const row of rows) add('tableRow', row, { table: whole });
     }
 
-    function readCells(row: SyntaxNode, inside: Markup[]): TableRow['cells'] {
-        const cells: TableRow['cells'] = [];
+    // A row reaches to the end of its line. The parser leaves out the spaces there, and it sees the first half of a Windows line ending as one more.
+    function findRowEnd(pos: number): number {
+        const { to } = findLine(text, pos);
+        return source[to - 1] === '\r' ? to - 1 : to;
+    }
+
+    function readCells(row: SyntaxNode, inside: Markup[]): TableCell[] {
+        const cells: TableCell[] = [];
+        let open = row.from;
+        let content: Span | undefined;
         let isAfterDelimiter = false;
+        const addCell = (close: number) => {
+            const start = text[open] === ' ' && open < close ? open + 1 : open;
+            const { from, to } = content ?? { from: start, to: start };
+            cells.push({ from, to, inside: inside.filter((markup) => markup.from >= from && markup.to <= to), room: { from: Math.min(start, from), to: Math.max(start, close) } });
+        };
         for (let child = row.firstChild; child; child = child.nextSibling) {
-            const { name, from, to } = child;
-            if (name === 'TableCell') cells.push({ from, to, inside: inside.filter((markup) => markup.from >= from && markup.to <= to) });
-            else if (isAfterDelimiter) cells.push(undefined);
-            isAfterDelimiter = name === 'TableDelimiter';
+            if (child.name === 'TableCell') content = child;
+            if (child.name === 'TableDelimiter') {
+                // Two pipes with nothing between them still make a cell. A row of only pipes had its text changed above, so the pipe is looked up in the file itself.
+                if (content || isAfterDelimiter) addCell(source.lastIndexOf('|', child.from));
+                open = child.to;
+                content = undefined;
+            }
+            isAfterDelimiter = child.name === 'TableDelimiter';
         }
+        // The last cell of a row needs no pipe after it.
+        if (content) addCell(findRowEnd(row.to));
         return cells;
     }
 
     function addLink(node: SyntaxNode): void {
         const [open, close] = node.getChildren('LinkMark');
         // "[draft]" parses as a link too, although nothing says where it points.
-        if (!close || !hasAddress(node)) return;
+        const address = close && findAddress(node);
+        if (address === undefined) return;
         if (node.name === 'Image') {
-            const url = node.getChild('URL');
-            const address = url ? text.slice(url.from, url.to).replace(/^<|>$/g, '') : undefined;
             const line = findLine(text, node.from);
             // An image with a line to itself is drawn there. In the middle of a sentence there is no room for it.
-            if (address && text.slice(line.from, line.to).replace(/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?/, '').trimEnd() === text.slice(node.from, node.to)) return add('imageBlock', node, { source: node, address });
+            if (address && text.slice(line.from, line.to).replace(/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?)?/, '').trimEnd() === text.slice(node.from, node.to)) return add('imageBlock', node, { source: node, address });
             add('image', node, { source: node, address });
         }
+        // An image without a description is only its icon, and a link without a label would leave nothing to see or click.
+        if (open.to === close.from) return node.name === 'Image' ? hide(node, node) : undefined;
         add('link', { from: open.to, to: close.from }, { wholeLink: { from: node.from, to: node.to } });
-        // With no label there would be nothing left to see or click.
-        if (open.to === close.from) return;
         hide(open, node);
         hide({ from: close.from, to: node.to }, node);
     }
@@ -253,7 +302,7 @@ export function collectMarkup(source: string): Markup[] {
         let { from } = quote;
         const skipColored = (node: SyntaxNode) => {
             for (let child = node.firstChild; child; child = child.nextSibling) {
-                if (!colored.test(child.name) || (child.name === 'Link' && !hasAddress(child))) {
+                if (!colored.test(child.name) || (child.name === 'Link' && findAddress(child) === undefined)) {
                     skipColored(child);
                     continue;
                 }
@@ -269,23 +318,31 @@ export function collectMarkup(source: string): Markup[] {
     function addListMark(mark: SyntaxNode): void {
         const item = mark.parent;
         const marker = item?.getChild('Task')?.getChild('TaskMarker');
-        if (marker) {
-            const source = { from: mark.from, to: marker.to };
+        const isOrdered = item?.parent?.name === 'OrderedList';
+        if (isOrdered) add('orderedMark', mark);
+        // The parser wants a space behind the box, and sees the first half of a Windows line ending as one.
+        if (marker && source[marker.to] !== '\r') {
+            // A box in an ordered list stands behind its number.
+            const box = { from: isOrdered ? marker.from : mark.from, to: marker.to };
             const isDone = text[marker.from + 1] !== ' ';
-            add(isDone ? 'doneTask' : 'openTask', source, { source });
-            hide(source, source);
+            add(isDone ? 'doneTask' : 'openTask', box, { source: box });
+            hide(box, box);
             if (isDone) add('doneTaskText', { from: skipSpace(text, marker.to), to: marker.parent!.to });
-        } else if (item?.parent?.name === 'OrderedList') {
-            add('orderedMark', mark);
-        } else {
+        } else if (!isOrdered) {
             add('bullet', mark, { source: mark });
             hide(mark, mark);
         }
     }
 }
 
-function hasAddress(link: SyntaxNode): boolean {
-    return Boolean(link.getChild('URL') ?? link.getChild('LinkLabel'));
+// The tables of a file, each one time. Every row of a table has a markup of its own.
+export function listTables(markups: Markup[]): Table[] {
+    return [...new Set(markups.flatMap(({ table }) => (table ? [table] : [])))];
+}
+
+// Upper case and lower case, and how many spaces there are, make no difference in the name of an address.
+function normalizeName(name: string): string {
+    return name.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 function skipSpace(text: string, pos: number): number {

@@ -7,11 +7,12 @@ My own editor features for VS Code, Antigravity IDE and Cursor, in one extension
 - `diff-safe-auto-save`: saves the file or notebook in front after `files.autoSaveDelay`, except while an Antigravity inline diff is under review in it. It does nothing unless `files.autoSave` is `off`.
     - Setting: `ideCustomizations.diffSafeAutoSave.enabled`
 - `markdown-editing`: shows Markdown as it reads while you edit it, in the normal text editor.
-    - Headings, bold, italic, links, lists, checkboxes, quotes, formulas and code blocks look the way they read. Symbols such as `**`, `#`, `$` and `` ``` `` show only in the part the cursor is in.
+    - Headings, bold, italic, links, lists, checkboxes, quotes, formulas and code blocks look the way they read. Symbols such as `**`, `#`, `$` and `` ``` `` show only in the part the cursor is in. After a mouse click they show a moment later, so that the text does not move under the mouse during the click. While text is selected with the mouse, they stay as they are.
     - Code blocks get the colors of the active theme in every language [Shiki](https://shiki.style) knows.
     - Formulas are drawn by [MathJax](https://www.mathjax.org), which Obsidian uses too. A formula with an error stays as source.
-    - Tables have lines and aligned columns instead of pipes, and long text wraps inside its column. The row the cursor is in shows its source.
-    - An image on a line of its own shows as a small picture, and at a readable size when the mouse is over it. An image inside a sentence shows as its description, with the same picture on hover. An image with an `https` address is fetched when its part of the file is drawn.
+    - Tables have lines and aligned columns instead of pipes, and long text wraps inside its column. A table stays drawn while you edit it: the cursor and the selection show inside the cell, and only the text next to the cursor shows symbols such as `**`. When the symbols need more room, the column gets wider or the row a line taller.
+    - In a table the keys work by cell. The arrow keys, Home and End move through the text of the cells. Tab goes to the next cell and Enter to the cell below, and both add a row at the end of the table. Backspace and Delete stop at the edge of a cell. Shift+Enter adds a line break (`<br>`), which shows as a small ↵, and Cmd+Enter adds a row below. The keys that move, copy and delete lines in VS Code do the same with rows. Cells that you copy from a table or a spreadsheet paste into the cells from the cursor on, with new rows and columns where the table ends. A whole row of a table, copied as a line, goes in above the row with the cursor. To add or remove a column by hand, run "Edit Table as Raw Markdown" from the right-click menu, which shows the table as source until the cursor leaves it. A table that you type by hand, and a row that you type below a table, stay as source until then too.
+    - An image on a line of its own shows as a small picture, and at a readable size when the mouse is over it. An image inside a sentence shows as its description, with the same picture on hover. An image with an `https` address is fetched when its part of the file is drawn, and shows as source until it has arrived.
     - Frontmatter is dimmed, and diffs stay as they are written.
     - Headings do not collect at the top of the editor while scrolling, and the first line has a little room above it. Both are defaults for Markdown files, so they also apply while this feature is off. To change them, set `editor.stickyScroll.enabled` or `editor.padding.top` under `[markdown]` in the user settings.
     - Setting: `ideCustomizations.markdownEditing.enabled`
@@ -23,9 +24,11 @@ An extension can restyle the text of a line, but it cannot change where a line w
 - VS Code counts hidden symbols when it wraps a line, so a row with a long hidden address or formula ends early.
 - Every line keeps the same height. Headings go up to twice the text size, which is as large as they can be without touching the lines around them. A tall formula uses the blank lines around it or shrinks to fit.
 - A picture is at most three lines high, and only with a blank line above and below it. Without them it is one line high, and two pictures share the blank line between them.
-- A heading that would not fit in 100 columns gets a smaller size.
-- A table row is as tall as the lines its source takes. When the text needs more room than that, the whole table gets smaller letters, down to 80% of the text size. If that is still not enough, its rows show as running text without columns.
-- A table is drawn as a picture, so a link in it opens only from the row's source, after a click on the row.
+- A heading that would not fit on one line of the window gets a smaller size, down to the size of the text.
+- A table is as tall as the lines its source takes, and its rows share that height. If the text needs more room than that, or a part of the table is folded, the table shows as source.
+- A table is drawn as a picture, so the matches of a search are not marked in it, and a link in it gets no underline while Cmd is held. A Cmd+click opens the link all the same.
+- In a table, Up and Down move by row, and Home and End go to the ends of the cell, also where the text of a cell takes several lines.
+- A click on a table row that is partly scrolled out of view can scroll the row into view first. The next click lands on the character.
 - The colors of tables and code come from the theme's own file, so `workbench.colorCustomizations` and `editor.tokenColorCustomizations` do not change them.
 
 ## Building

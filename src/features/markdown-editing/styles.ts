@@ -13,7 +13,7 @@ export function styleFont({ isBold, isItalic }: { isBold?: boolean; isItalic?: b
 
 export const HEADING_SIZES: Record<HeadingKind, number> = { heading1: 2, heading2: 1.7, heading3: 1.45, heading4: 1.25, heading5: 1.1, heading6: 1 };
 
-const MUTED = new vscode.ThemeColor('descriptionForeground');
+export const MUTED = new vscode.ThemeColor('descriptionForeground');
 const LINE_COLOR = 'color-mix(in srgb, var(--vscode-editor-foreground) 55%, transparent)';
 const CODE_BACKGROUND = 'color-mix(in srgb, var(--vscode-editor-foreground) 8%, transparent)';
 // A dashed border would pick its own dash length, so the dashes are a repeated gradient.
@@ -21,19 +21,14 @@ const CODE_LINE = 'background-image: repeating-linear-gradient(90deg, color-mix(
 const CHECKBOX = 'display: inline-block; box-sizing: border-box; width: 1.1em; height: 1.1em; margin-right: 0.1em; vertical-align: -0.2em; border-radius: 0.25em;';
 const CHECK_IMAGE = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>').toString('base64')}`;
 
-const STYLES: Record<MarkupKind, vscode.DecorationRenderOptions> = {
-    heading1: styleHeading('heading1'),
-    heading2: styleHeading('heading2'),
-    heading3: styleHeading('heading3'),
-    heading4: styleHeading('heading4'),
-    heading5: styleHeading('heading5'),
-    heading6: styleHeading('heading6'),
+const STYLES: Record<Exclude<MarkupKind, HeadingKind>, vscode.DecorationRenderOptions> = {
     strong: styleFont({ isBold: true }),
     emphasis: styleFont({ isItalic: true }),
     strikethrough: { textDecoration: 'line-through' },
     inlineCode: { backgroundColor: CODE_BACKGROUND, borderRadius: '3px' },
+    // Of two styles for the same text, the one further up here counts, and a link in a task that is done looks done.
+    doneTaskText: { textDecoration: 'line-through', color: MUTED },
     link: { color: new vscode.ThemeColor('textLink.foreground'), textDecoration: 'underline; text-underline-position: auto !important; text-underline-offset: 0.2em !important' },
-    image: { before: { contentText: '▣ ', color: MUTED } },
     // The lines at the top and bottom keep two blocks apart when the cursor is between them, because the highlight of the cursor's line can look much like the background of a block.
     codeBlock: { isWholeLine: true, backgroundColor: CODE_BACKGROUND },
     codeBlockTop: { isWholeLine: true, backgroundColor: `${CODE_BACKGROUND}; ${CODE_LINE} top` },
@@ -43,32 +38,45 @@ const STYLES: Record<MarkupKind, vscode.DecorationRenderOptions> = {
     // What these show differs from place to place, so it is set where they are drawn.
     codeLanguage: {},
     formula: {},
+    // The lines that show how far text is indented would go through the formula.
+    formulaLine: { isWholeLine: true, backgroundColor: 'transparent; .view-overlays > div:has(> &) > .core-guide { display: none; }' },
     tableRow: {},
+    lineBreak: {},
+    image: {},
     imageBlock: {},
     bullet: { before: { contentText: '•', color: MUTED, ...injectCss('display: inline-block; width: 1ch; text-align: center;') } },
     orderedMark: { color: MUTED },
     openTask: { before: { contentText: '', ...injectCss(`${CHECKBOX} border: 1px solid ${LINE_COLOR};`) } },
     doneTask: { before: { contentText: '', ...injectCss(`${CHECKBOX} background: var(--vscode-textLink-foreground) url("${CHECK_IMAGE}") center / 90% no-repeat;`) } },
-    doneTaskText: { textDecoration: 'line-through', color: MUTED },
     quoteBar: { opacity: '0', before: { contentText: '', ...injectCss(`position: absolute; top: 0; bottom: 0; border-left: 3px solid ${LINE_COLOR};`) } },
+    // The letter spacing makes VS Code measure where the text is.
+    quoteLine: { letterSpacing: '0px' },
+    quoteStart: { letterSpacing: '0px' },
     // Many themes make quotes a gray that is hard to read.
     quoteText: { color: new vscode.ThemeColor('editor.foreground') },
     // VS Code marks the color option as important, which would cover the colors of the code.
     quoteCode: injectCss('color: var(--vscode-editor-foreground);'),
     rule: { isWholeLine: true, backgroundColor: `transparent; background-image: linear-gradient(${LINE_COLOR}, ${LINE_COLOR}); background-size: 100% 1px; background-position: center; background-repeat: no-repeat` },
+    // In a quote, the line starts behind the bar.
+    quotedRule: { isWholeLine: true, backgroundColor: `transparent; background-image: linear-gradient(${LINE_COLOR}, ${LINE_COLOR}); background-size: 100% 1px; background-position: 2ch center; background-repeat: no-repeat` },
     frontmatter: { color: MUTED },
-    // With "display: none", VS Code could not measure where the hidden text is, and would skip any background or selection that starts in it.
-    hidden: { letterSpacing: '0px', ...injectCss('font-size: 0 !important;') },
+    // VS Code takes a click to the nearest place that it can measure, and every place in hidden text measures the same, so a click on a letter next to a hidden symbol could land behind the symbol or inside it. A symbol of one character moves the text behind it by a pixel, and its two places measure a pixel and a half apart: VS Code rounds what it measures to whole pixels, and on a line of plain English it moves a place by up to a pixel to where a letter of the normal width would be.
+    hidden: { letterSpacing: '0px', ...injectCss('font-size: 0 !important; margin: 0 1.5px 0 -0.5px;') },
+    // Of a longer symbol only the first character is in the line, which is the place in front of the symbol. VS Code cannot measure a place in the rest, so no click lands there.
+    hiddenStart: { letterSpacing: '0px', ...injectCss('font-size: 0 !important;') },
+    // VS Code skips a background or a selection that starts or ends where it cannot measure, and the end of a line is such a place for a selection, so the rest that starts or ends a line stays in the line. A picture that another kind draws inside the rest is an element without text, and stays as well.
+    hiddenRest: { letterSpacing: '0px', ...injectCss('&:not(:empty) { display: none; } &:first-child:not(:empty) { display: inline; font-size: 0 !important; margin-right: 1.5px; } &:last-child { display: inline; font-size: 0 !important; }') },
 };
 
-// The letter spacing has no effect of its own. It makes VS Code measure the line instead of assuming that every character is one cell wide, which keeps the cursor where the text is.
-function styleHeading(kind: HeadingKind): vscode.DecorationRenderOptions {
-    return { letterSpacing: '0px', ...injectCss(`font-weight: bold; font-size: ${HEADING_SIZES[kind]}em;`), rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen };
+// Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
+export function styleQuoteRows(line: string, start: string): string {
+    const first = `.view-line:not(:has(> span > ${start})) > span > ${line}:not(${line} ~ ${line}):not(&)`;
+    return `${first} { margin-left: 8px; } ${first}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`;
 }
 
-export function createMarkupTypes(): Map<MarkupKind, vscode.TextEditorDecorationType> {
+export function createMarkupTypes(): Map<string, vscode.TextEditorDecorationType> {
     return new Map(Object.entries(STYLES).map(([kind, style]) => [
-        kind as MarkupKind,
+        kind,
         vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, ...style }),
     ]));
 }

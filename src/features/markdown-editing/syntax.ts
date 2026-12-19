@@ -10,6 +10,8 @@ function parseInlineMath(cx: InlineContext, next: number, from: number): number 
     if (size === 1 && /\s/.test(cx.slice(start, start + 1))) return -1;
     for (let pos = start; pos < cx.end; pos++) {
         const char = cx.slice(pos, pos + 1);
+        // A backtick starts code, which no formula reaches into.
+        if (char === '`') return -1;
         if (char === '\\') pos++;
         else if (char === '$') {
             const isClosing = size === 2
@@ -57,18 +59,6 @@ function parseBlockMath(cx: BlockContext, line: Line & { depth?: number }): bool
     return true;
 }
 
-function parseFrontmatter(cx: BlockContext, line: Line): boolean {
-    if (cx.lineStart !== 0 || line.text.trimEnd() !== '---') return false;
-    while (cx.nextLine()) {
-        if (line.text.trimEnd() !== '---') continue;
-        cx.addElement(cx.elt('Frontmatter', 0, cx.lineStart + 3));
-        cx.nextLine();
-        return true;
-    }
-    cx.addElement(cx.elt('Frontmatter', 0, cx.prevLineEnd()));
-    return true;
-}
-
 const EXTRA_SYNTAX: MarkdownConfig = {
     defineNodes: [
         'InlineMath',
@@ -76,11 +66,9 @@ const EXTRA_SYNTAX: MarkdownConfig = {
         'MathText',
         { name: 'BlockMath', block: true },
         { name: 'OpenMath', block: true },
-        { name: 'Frontmatter', block: true },
     ],
     parseInline: [{ name: 'InlineMath', parse: parseInlineMath }],
     parseBlock: [
-        { name: 'Frontmatter', before: 'LinkReference', parse: parseFrontmatter },
         { name: 'BlockMath', before: 'FencedCode', parse: parseBlockMath, endLeaf: (_cx, line) => isBlockMathStart(line) },
     ],
 };

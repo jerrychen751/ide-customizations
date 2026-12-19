@@ -33,6 +33,577 @@
         "editor.padding.top": 8
       }
     },
+    "commands": [
+      {
+        "command": "ideCustomizations.markdownTable.editAsSource",
+        "title": "Edit Table as Raw Markdown",
+        "category": "IDE Customizations"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "ideCustomizations.markdownTable.editAsSource",
+          "when": "editorLangId == markdown && config.ideCustomizations.markdownEditing.enabled"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "ideCustomizations.markdownTable.editAsSource",
+          "when": "ideCustomizations.inMarkdownTable",
+          "group": "1_modification@9"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "key": "left",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "left"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "shift+left",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "left",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "right",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "right"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "shift+right",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "right",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "up",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "up"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible"
+      },
+      {
+        "key": "shift+up",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "up",
+          "select": true
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable)"
+      },
+      {
+        "key": "down",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "down"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible"
+      },
+      {
+        "key": "shift+down",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "down",
+          "select": true
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable)"
+      },
+      {
+        "key": "home",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "start"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "shift+home",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "start",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "end",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "end"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "shift+end",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "end",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "ctrl+left",
+        "mac": "alt+left",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "wordLeft"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "ctrl+shift+left",
+        "mac": "shift+alt+left",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "wordLeft",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "ctrl+right",
+        "mac": "alt+right",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "wordRight"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "ctrl+shift+right",
+        "mac": "shift+alt+right",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "wordRight",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "cmd+left",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "start"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "shift+cmd+left",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "start",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "cmd+right",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "end"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac && !inlineSuggestionVisible"
+      },
+      {
+        "key": "shift+cmd+right",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "end",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+a",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "start"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+shift+a",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "start",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+e",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "end"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+shift+e",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "end",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+b",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "left"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+shift+b",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "left",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+f",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "right"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+shift+f",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "right",
+          "select": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && isMac"
+      },
+      {
+        "key": "ctrl+p",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "up"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && isMac && !suggestWidgetVisible"
+      },
+      {
+        "key": "ctrl+shift+p",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "up",
+          "select": true
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && isMac"
+      },
+      {
+        "key": "ctrl+n",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "down"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && isMac && !suggestWidgetVisible"
+      },
+      {
+        "key": "ctrl+shift+n",
+        "command": "ideCustomizations.markdownTable.move",
+        "args": {
+          "to": "down",
+          "select": true
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && isMac"
+      },
+      {
+        "key": "ctrl+alt+up",
+        "mac": "alt+cmd+up",
+        "command": "ideCustomizations.markdownTable.addCursor",
+        "args": {
+          "to": "up"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "ctrl+alt+down",
+        "mac": "alt+cmd+down",
+        "command": "ideCustomizations.markdownTable.addCursor",
+        "args": {
+          "to": "down"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "left"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "shift+backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "left"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "delete",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "right"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "ctrl+backspace",
+        "mac": "alt+backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "wordLeft"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "ctrl+delete",
+        "mac": "alt+delete",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "wordRight"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "ctrl+h",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "left"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+d",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "right"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
+      },
+      {
+        "key": "cmd+backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "start"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac && !(antigravity.agentBarVisible && antigravity.canAcceptOrRejectAllAgentEditsInFile)"
+      },
+      {
+        "key": "cmd+delete",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "end"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+k",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "end"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "left"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+delete",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "right"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+alt+backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "wordLeft"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+alt+delete",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "wordRight"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "tab",
+        "command": "ideCustomizations.markdownTable.goToCell",
+        "args": {
+          "to": "next"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && (!suggestWidgetVisible || !suggestWidgetHasFocusedSuggestion) && !inSnippetMode && !inlineSuggestionVisible && !inlineEditIsVisible && !antigravity.customCompletionShown && !editorTabMovesFocus"
+      },
+      {
+        "key": "shift+tab",
+        "command": "ideCustomizations.markdownTable.goToCell",
+        "args": {
+          "to": "previous"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && !inSnippetMode && !editorTabMovesFocus"
+      },
+      {
+        "key": "enter",
+        "command": "ideCustomizations.markdownTable.goToCell",
+        "args": {
+          "to": "below"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && (!suggestWidgetVisible || !suggestWidgetHasFocusedSuggestion || !acceptSuggestionOnEnter)"
+      },
+      {
+        "key": "shift+enter",
+        "command": "ideCustomizations.markdownTable.insert",
+        "args": {
+          "text": "<br>",
+          "otherwise": "\n"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+enter",
+        "mac": "cmd+enter",
+        "command": "ideCustomizations.markdownTable.addRow",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && !(antigravity.agentBarVisible && antigravity.canAcceptOrRejectAllAgentEditsInFile)"
+      },
+      {
+        "key": "ctrl+shift+enter",
+        "mac": "shift+cmd+enter",
+        "command": "ideCustomizations.markdownTable.addRow",
+        "args": {
+          "above": true
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "alt+up",
+        "command": "ideCustomizations.markdownTable.changeRows",
+        "args": {
+          "command": "editor.action.moveLinesUpAction"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "alt+down",
+        "command": "ideCustomizations.markdownTable.changeRows",
+        "args": {
+          "command": "editor.action.moveLinesDownAction"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly"
+      },
+      {
+        "key": "ctrl+shift+alt+up",
+        "mac": "shift+alt+up",
+        "command": "ideCustomizations.markdownTable.changeRows",
+        "args": {
+          "command": "editor.action.copyLinesUpAction"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+shift+alt+down",
+        "mac": "shift+alt+down",
+        "command": "ideCustomizations.markdownTable.changeRows",
+        "args": {
+          "command": "editor.action.copyLinesDownAction"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+shift+k",
+        "mac": "shift+cmd+k",
+        "command": "ideCustomizations.markdownTable.changeRows",
+        "args": {
+          "command": "editor.action.deleteLines"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+j",
+        "command": "noop",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+o",
+        "command": "noop",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "ctrl+t",
+        "command": "noop",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+      },
+      {
+        "key": "shift+\\",
+        "command": "ideCustomizations.markdownTable.insert",
+        "args": {
+          "text": "|",
+          "otherwise": "|"
+        },
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+c",
+        "mac": "cmd+c",
+        "command": "ideCustomizations.markdownTable.copy",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && editorHasSelection"
+      },
+      {
+        "key": "ctrl+x",
+        "mac": "cmd+x",
+        "command": "ideCustomizations.markdownTable.cut",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+v",
+        "mac": "cmd+v",
+        "command": "ideCustomizations.markdownTable.paste",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
+        "key": "ctrl+u",
+        "mac": "cmd+u",
+        "command": "ideCustomizations.markdownTable.undoCursor",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      }
+    ],
     "configuration": {
       "title": "IDE Customizations",
       "properties": {

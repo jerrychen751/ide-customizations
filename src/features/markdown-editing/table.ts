@@ -1,8 +1,8 @@
-import { formatInlineFormula } from './draw.ts';
-import type { Formula } from './formula.ts';
-import type { CodeHighlighter } from './highlighter.ts';
-import type { Table, TableCell } from './markup.ts';
-import { type CellUnit, countCellLines, countColumns, countSourceLines, layoutTable, measureCharacter, type TableLayout } from './table-layout.ts';
+import { formatInlineFormula, growToSymbols } from './draw.ts';
+import type { FormulaRenderer } from './formula.ts';
+import type { CodeHighlighter, CodeToken } from './highlighter.ts';
+import type { Span, Table, TableCell } from './markup.ts';
+import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countCutWords, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, widenColumns } from './table-layout.ts';
 
 export interface EditorMetrics {
     fontFamily: string;
@@ -15,106 +15,595 @@ export interface EditorMetrics {
     rightMargin: number;
     // The wrap column that the settings ask for, when the window has room for this many columns.
     findWrapColumn: (columns: number) => number;
+    // The width of the cursor in pixels, and VS Code's name for the way it blinks.
+    cursorWidth: number;
+    cursorBlinking: string;
 }
 
-// The CSS that draws a row down from its first line, and up from its last. VS Code draws only what belongs to a line in view, so together they keep a row whole while one end of it is scrolled out.
-interface DrawnRow {
-    fromTop: string;
-    fromBottom: string;
+// Both ends of a selection as places in the file. A cursor has both at the same place.
+export interface Selection {
+    anchor: number;
+    active: number;
 }
 
-export type TableRenderer = (text: string, table: Table, metrics: EditorMetrics, renderFormula?: (tex: string, isDisplayMath: boolean) => Formula | undefined) => DrawnRow[];
+// A stretch of the source of a row that takes clicks, or that tells such stretches where they are drawn. Its places are counted from the start of the row, and styleTarget turns its key into CSS.
+interface ClickTarget {
+    from: number;
+    to: number;
+    key: string;
+}
 
-// A row is a picture with a small web page in it, placed over the lines its source takes. The page picks the layout for the width it gets, because an extension cannot ask how wide the editor is.
-export function createTableRenderer({ foreground, background, link, highlight }: { link: string } & Pick<CodeHighlighter, 'foreground' | 'background' | 'highlight'>): TableRenderer {
-    // The narrowest and the widest editor that a row has a layout for.
+export interface DrawnRow {
+    // The CSS for the source of the row, which tells the click targets where the row is drawn, and the CSS for the lines of the editor that hold the row. Only a row with targets needs them.
+    places: string;
+    lineStyle: string;
+    // The CSS that draws the cursors of the row, in two pictures of their own. A cursor that moves leaves the pictures of the table as they are. The third is the rule for a drag along the line of text of a cursor, which styleLines tells about.
+    carets?: { fromTop: string; fromBottom: string; drag: string };
+    targets: ClickTarget[];
+}
+
+// How wide the columns of a table are from this width of the editor on, and the longest word of each column by then.
+export interface ColumnWidths {
+    from: number;
+    widths: number[];
+    padding: number;
+    longestWords: number[];
+}
+
+// A table as it is drawn. A long table has many rows and a key changes only a few of them, so a row or a picture is drawn when it is asked for. The rules name the targets for whole rows as <start> and <end>, the source of a row by its table and its place in it as <row 1 2>, and what is over the rows that share a picture as <part 1 0>.
+export interface DrawnTable {
+    // The CSS for the source of all rows, which hides it.
+    source: string;
+    columns: ColumnWidths[];
+    drawRow: (row: number) => DrawnRow;
+    // The rule that gives up to PART_SIZE rows the picture that they share.
+    drawPart: (part: number) => string;
+}
+
+// The rows that share a picture. The browser makes a picture anew when anything in it changes, and that takes about as long for one row as for many.
+export const PART_SIZE = 20;
+
+// The selections are drawn in the cells. The cursors are the stretches of the file whose symbols show. The overhang is how far the line above the table reaches into it, in pixels. The columns are the ones from before the last edit.
+export type TableRenderer = (text: string, table: Table, id: number, metrics: EditorMetrics, selections: Selection[], cursors: Span[], overhang: number, formulas?: FormulaRenderer, columnsBefore?: ColumnWidths[]) => DrawnTable;
+
+interface Unit extends CellUnit {
+    // The places in the file in front of it and behind it.
+    at: number;
+    end: number;
+    // How its source takes clicks: as the characters that it is, as one character in a box of its width, or as two halves, which are the first and the last character of the source.
+    target: 'text' | 'box' | 'halves';
+    html: string;
+    css: string;
+    isCode: boolean;
+}
+
+// The layout of the table from one width of the editor up to the next. Without a layout the text does not fit, and the source shows instead.
+interface Bucket {
+    columns: number;
+    // The width that the layout was made for.
+    planned: number;
+    // The lines that the source of each row takes, and the lines up to the end of each row.
+    counts: number[];
+    ends: number[];
+    layout?: TableLayout;
+    // The place of the first bucket whose columns are as wide. The text of a cell breaks and lines up the same way in both.
+    shape: number;
+}
+
+// The table is a small web page inside pictures, each for a few rows. Each row of the source shows the stretch of its picture that lies over its lines. The page picks the layout for the width it gets, because an extension cannot ask how wide the editor is. The cursor is a picture as well: the real one stays in the hidden source.
+export function createTableRenderer({ foreground, background, link, muted, cursor, selection, inactiveSelection, highlight }: { link: string; muted: string; cursor: string; selection: string; inactiveSelection: string } & Pick<CodeHighlighter, 'foreground' | 'background' | 'highlight'>): TableRenderer {
+    // The narrowest and the widest editor that a table has a layout for.
     const [minColumns, maxColumns] = [10, 500];
-    const cache = new Map<string, DrawnRow[]>();
+    const segmenter = new Intl.Segmenter();
+    const cache = new Map<string, { size: number; table: DrawnTable }>();
     let cacheSize = 0;
-    return (text, table, metrics, renderFormula) => {
+    // Into how many lines VS Code breaks a line of source at each width. Most rows are as they were at the last drawing.
+    const sourceCounts = new Map<string, number[]>();
+    return (text, table, id, metrics, selections, cursors, overhang, formulas, columnsBefore = []) => {
         const tokens = highlight(text.slice(table.from, table.to), 'markdown');
+        const firstLine = text.lastIndexOf('\n', table.rows[0].from - 1) + 1;
+        const marks = selections.map(({ anchor, active }) => ({ active, from: Math.min(anchor, active), to: Math.max(anchor, active) })).filter(({ from, to }) => from <= table.to && to >= firstLine);
         // The colors and the formulas can arrive after the first drawing.
-        const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], metrics, metrics.findWrapColumn(minColumns), metrics.findWrapColumn(maxColumns), tokens.length, Boolean(renderFormula)]);
-        let rows = cache.get(key);
-        if (!rows) {
-            rows = renderRows();
-            cache.set(key, rows);
-            cacheSize += measureSize(rows);
-            // Each keystroke in a table draws it again, and a long table takes a few megabytes.
-            for (const [oldKey, oldRows] of cache) {
-                if (cacheSize < 50_000_000 || oldKey === key) break;
-                cache.delete(oldKey);
-                cacheSize -= measureSize(oldRows);
-            }
+        const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], id, overhang, metrics, metrics.findWrapColumn(minColumns), metrics.findWrapColumn(maxColumns), tokens.length, formulas?.definitions, columnsBefore, [...marks.map(({ active, from, to }) => [active, from, to]), ...cursors.filter(({ from, to }) => from <= table.to && to >= table.from).map(({ from, to }) => [from, to])].map((offsets) => offsets.map((offset) => Math.max(-1, Math.min(offset, table.to + 1) - table.from)))]);
+        const known = cache.get(key);
+        if (known) return known.table;
+        // Each keystroke and each move of the cursor in a table draws it again, and a long table takes a few megabytes.
+        for (const [oldKey, { size }] of cache) {
+            if (cacheSize < 50_000_000) break;
+            cache.delete(oldKey);
+            cacheSize -= size;
         }
-        return rows;
+        const { source, columns, drawRow, drawPart } = planTable();
+        const count = (size: number) => {
+            if (cache.get(key) !== entry) return;
+            entry.size += size;
+            cacheSize += size;
+        };
+        const entry = {
+            size: 0,
+            table: {
+                source,
+                columns,
+                drawRow: remember((row) => {
+                    const drawn = drawRow(row);
+                    count(drawn.places.length + (drawn.carets ? drawn.carets.fromTop.length + drawn.carets.fromBottom.length : 0));
+                    return drawn;
+                }),
+                drawPart: remember((part) => {
+                    const rule = drawPart(part);
+                    count(rule.length);
+                    return rule;
+                }),
+            },
+        };
+        cache.set(key, entry);
+        return entry.table;
 
-        function renderRows(): DrawnRow[] {
+        function planTable(): DrawnTable {
             const { alignments } = table;
-            const contents = table.rows.map(({ cells }) => cells.map((cell) => cell && renderCell(cell)));
-            const naturalWidths = alignments.map((_alignment, column) => Math.max(1, ...contents.map((cells) => (cells[column]?.units ?? []).reduce((sum, { width }) => sum + width, 0))));
-            const cellLines = contents.map((cells) => cells.map((cell, column) => cell && countCellLines(cell.units, naturalWidths[column])));
-            const { fontFamily, fontSize, lineHeight, tabSize, rightMargin, findWrapColumn } = metrics;
-            const indent = countColumns(text.slice(text.lastIndexOf('\n', table.rows[0].from - 1) + 1, table.rows[0].from), tabSize);
-            const sourceLines = table.rows.map(({ lines }) => lines.map((line) => countSourceLines(line, 1, maxColumns, tabSize)));
-            const styles = table.rows.map(() => '');
-            let previous: { columns: number; counts: string; layout: TableLayout } | undefined;
+            const { fontFamily, fontSize, lineHeight, tabSize, rightMargin, findWrapColumn, cursorWidth, cursorBlinking } = metrics;
+            // A cell with an end of a selection in it draws the cursor and the selection. The spaces that only line up the pipes of the source show as far as an end of a selection is among them. The symbols that a cursor touches show, as they do in the text outside of tables.
+            let nextToken = 0;
+            const contents = table.rows.map(({ from: rowFrom, to: rowTo, cells }) => {
+                const colors: CodeToken[] = [];
+                while (nextToken < tokens.length && tokens[nextToken].to + table.from <= rowFrom) nextToken++;
+                for (let i = nextToken; i < tokens.length && tokens[i].from + table.from < rowTo; i++) colors.push({ ...tokens[i], from: tokens[i].from + table.from, to: tokens[i].to + table.from });
+                return alignments.map((_alignment, column) => {
+                    const cell = cells[column];
+                    if (!cell) return undefined;
+                    const ends = marks.flatMap(({ from, to }) => [from, to]).filter((offset) => cell.room.from <= offset && offset <= cell.room.to);
+                    const span = { from: Math.min(cell.from, ...ends), to: Math.max(cell.to, ...ends) };
+                    // A cell in the middle of a selection stays as it is, so that the table keeps its shape while the mouse selects over many rows.
+                    const touching = cursors.filter((cursor) => [cursor.from, cursor.to].some((end) => cell.room.from <= end && end <= cell.room.to));
+                    const unitsAtRest = readCell(cell, cell, [], colors);
+                    const units = ends.length > 0 || touching.length > 0 ? readCell(cell, span, touching, colors) : unitsAtRest;
+                    // Symbols and spaces only add units to a cell, so a cell with as many units as at rest is as it is at rest.
+                    return { cell, span, hasEnd: ends.length > 0, units: units.length === unitsAtRest.length ? unitsAtRest : units, unitsAtRest };
+                });
+            });
+            const measureColumn = (column: number, key: 'units' | 'unitsAtRest') => Math.max(1, ...contents.map((cells) => (cells[column]?.[key] ?? []).reduce((sum, { width }) => sum + width, 0)));
+            // The columns are planned for the table as it is without a selection, so that a click in a cell moves no column.
+            const widthsAtRest = alignments.map((_alignment, column) => measureColumn(column, 'unitsAtRest'));
+            const linesAtRest = contents.map((cells) => cells.map((content, column) => content && countCellLines(content.unitsAtRest, widthsAtRest[column])));
+            // The widths at which no cell takes a second line.
+            const naturalWidths = alignments.map((_alignment, column) => Math.max(widthsAtRest[column], measureColumn(column, 'units')));
+            const cellLines = contents.map((cells, row) => cells.map((content, column) => content && (content.units === content.unitsAtRest ? linesAtRest[row][column] : countCellLines(content.units, naturalWidths[column]))));
+            const longestWords = alignments.map((_alignment, column) => Math.max(...contents.map((cells) => measureLongestWord(cells[column]?.unitsAtRest ?? []))));
+            const readPlan = remember((i) => {
+                if (i === 3) return planWidths(cellLines, naturalWidths);
+                const cutWords = i === 1 ? widthsAtRest.map((width, column) => contents.map((cells) => countCutWords(cells[column]?.unitsAtRest ?? [], width)).reduce((sums, cuts) => sums.map((sum, at) => sum + cuts[at]))) : undefined;
+                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, cutWords);
+                return (room: number) => {
+                    const widths = plan(room);
+                    return widths && widenColumns(widths, room, linesAtRest, cellLines);
+                };
+            });
+            const widest = readPlan(0)(Infinity)!;
+            // The first plan whose text fits: the one that changes least while the user types, the one that keeps words whole, the one that takes the fewest lines, and the one for the text with the symbols that show in it now.
+            const isAtRest = cellLines.every((lines, row) => lines.every((cell, column) => cell === linesAtRest[row][column]));
+            const findLayout = (counts: number[], columns: number, before?: ColumnWidths): { layout?: TableLayout; isKept?: boolean } => {
+                const room = before ? columns - countFrameColumns(alignments.length, before.padding, fontSize) - before.widths.reduce((sum, width) => sum + width, 0) : -1;
+                const isKeeping = room >= 0 && before!.widths.length === alignments.length && before!.widths.every((width, column) => width >= longestWords[column] || before!.longestWords[column] >= longestWords[column]);
+                const keep = (closest?: number) => (isKeeping ? layoutTable((all) => widenColumns(before!.widths, all, linesAtRest, cellLines), cellLines, counts, columns, fontSize, lineHeight, overhang, [before!.padding], closest) : undefined);
+                const plan = (closest?: number) => {
+                    for (const i of isAtRest ? [0, 1, 2] : [0, 1, 2, 3]) {
+                        const layout = layoutTable(readPlan(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
+                        if (layout) return layout;
+                    }
+                    return undefined;
+                };
+                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines. Lines that are very close are better than columns that move, and than the source.
+                const kept = keep() ?? (marks.length > 0 ? keep(CLOSEST_LINES) : undefined);
+                if (kept && marks.length > 0) return { layout: kept, isKept: true };
+                const planned = plan();
+                return kept && planned && countLines(kept) <= countLines(planned) ? { layout: kept, isKept: true } : { layout: planned ?? plan(CLOSEST_LINES) };
+            };
+            const countLines = ({ lines }: TableLayout) => lines.reduce((sum, count) => sum + count, 0);
+            const prefix = text.slice(firstLine, table.rows[0].from);
+            const indent = countColumns(prefix, tabSize);
+            const sourceLines = table.rows.map(({ lines }) => lines.map((line) => {
+                const lineKey = `${tabSize} ${line}`;
+                const counts = sourceCounts.get(lineKey) ?? countSourceLines(line, 1, maxColumns, tabSize);
+                if (sourceCounts.size > 5000) sourceCounts.clear();
+                sourceCounts.set(lineKey, counts);
+                return counts;
+            }));
+            const buckets: Bucket[] = [];
+            const columnsNow: ColumnWidths[] = [];
+            const shapes = new Map<string, number>();
+            // From here on the whole table fits with every cell on one line.
+            const widestColumns = indent + countFrameColumns(widest.length, 2, fontSize) + widest.reduce((sum, width) => sum + width, 0);
+            let step = minColumns;
             for (let columns = minColumns; columns <= maxColumns; columns++) {
                 const wrapColumn = findWrapColumn(columns);
                 const counts = sourceLines.map((lines) => lines.reduce((sum, line) => sum + (line[wrapColumn - 1] ?? 1), 0));
-                const isNatural = previous?.layout.fontScale === 1 && previous.layout.widths?.every((width, i) => width === naturalWidths[i]);
-                // A few columns more or less do not change much, so most widths share a layout with the one before.
-                if (previous?.counts === counts.join() && (isNatural || columns - previous.columns < Math.max(4, columns / 20))) continue;
-                const layout = layoutTable(cellLines, naturalWidths, counts, columns - indent, fontSize, lineHeight);
-                previous = { columns, counts: counts.join(), layout };
-                const { widths, fontScale } = layout;
-                const grid = widths ? `display: grid; grid-template-columns: ${widths.map((width) => `calc(${width + 2}ch + 2px)`).join(' ')}` : 'display: block';
-                counts.forEach((count, row) => {
-                    styles[row] += `@container (min-width: ${columns === minColumns ? 0 : columns - indent}ch) { .row { height: ${count * lineHeight}px; ${grid}; font-size: ${fontSize * fontScale}px; line-height: ${layout.lineHeight}px; } .cell { display: ${widths ? 'grid' : 'inline'}; } .text { display: ${widths ? 'block' : 'inline'}; } }`;
+                // A few columns more or less do not change much, so a layout is for the widths up to the next step. The steps are the same for every table, so a letter that the user types does not move them.
+                if (columns >= step + Math.max(4, step / 20)) step = columns;
+                const planned = columns < widestColumns ? step : widestColumns;
+                const previous = buckets.at(-1);
+                const before = columnsBefore.filter(({ from }) => from <= columns).at(-1);
+                if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns) continue;
+                // Where all of the table fits, each column is as wide as its text.
+                const { layout, isKept } = findLayout(counts, planned - indent, columns < widestColumns ? before : undefined);
+                let end = 0;
+                const widths = layout ? `${layout.padding} ${layout.widths.join(' ')}` : '';
+                if (!shapes.has(widths)) shapes.set(widths, buckets.length);
+                // Columns that are wider only while symbols show in a cell count as they were.
+                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords } : before;
+                if (chosen && JSON.stringify(chosen.widths) !== JSON.stringify(columnsNow.at(-1)?.widths)) columnsNow.push({ ...chosen, from: columns });
+                buckets.push({ columns, planned, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
+            }
+            // The widths of the editor that a bucket is for, as the page in the picture sees them and as the lines of the editor do.
+            const limitPage = (first: number, last = first) => [first > 0 && `(width >= ${buckets[first].columns - indent}ch)`, last + 1 < buckets.length && `(width < ${buckets[last + 1].columns - indent}ch)`].filter(Boolean).join(' and ') || '(width >= 0px)';
+            const limitEditor = (first: number, last: number) => [first > 0 && `(width >= calc(${buckets[first].columns}ch + ${rightMargin}px))`, last + 1 < buckets.length && `(width < calc(${buckets[last + 1].columns}ch + ${rightMargin}px))`].filter(Boolean).join(' and ') || '(width >= 0px)';
+            // The buckets next to each other that have the same value, as one stretch of widths each.
+            const mergeBuckets = (values: (string | undefined)[], limit = limitEditor) => values.flatMap((value, first) => {
+                if (value === undefined || values[first - 1] === value) return [];
+                let last = first;
+                while (values[last + 1] === value) last++;
+                return [{ limit: limit(first, last), value }];
+            });
+            const writeLimits = (stretches: { limit: string; value: string }[]) => stretches.map(({ limit, value }) => ` @container ${limit} { ${value} }`).join('');
+
+            // Where the text does not fit, the source shows as VS Code lays it out.
+            const shows = writeLimits(mergeBuckets(buckets.map(({ layout }) => (layout ? undefined : 'font-size: inherit !important;'))));
+            // The browser checks every line of the editor against each rule for the lines of a table, so those rules are few and hold only what a line itself reads: whether the table is drawn at a width (--d, --i), and what stays the same at every width.
+            const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout }) => (layout ? '--d: block; --i: inline;' : undefined))));
+            const half = Math.floor(lineHeight / 2);
+            const source = `font-size: 0 !important; .view-lines:has(&) { container-type: inline-size; }${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px;${linePlaces} }`;
+
+            // Where the text of a row starts below the top of the row. The text is in the middle of its row. The first row has a line above it, and every row has one below.
+            const findTextTop = ({ heights, lines, lineHeight: textHeight }: TableLayout, row: number) => {
+                const top = row === 0 ? 1 : 0;
+                return top + Math.floor((heights[row] - top - 1 - lines[row] * textHeight) / 2);
+            };
+            const findPlainTop = (layout: TableLayout) => Math.floor((lineHeight - 1 - layout.lineHeight) / 2);
+            const readRow = remember((row) => {
+                const cells = contents[row];
+                // The unit that each line of text starts with, by bucket and column.
+                const readStarts = remember((shape) => cells.map((content, column) => {
+                    const width = buckets[shape].layout!.widths[column];
+                    return content && (cellLines[row][column]![width - 1] ?? 1) > 1 ? breakCellLines(content.units, width) : [0];
+                }));
+                const starts = buckets.map(({ layout, shape }) => layout && readStarts(shape));
+                // Every unit that starts a line at some width has an element in front of it, which breaks the line at the widths that need it.
+                const breaks = cells.map((_content, column) => new Map([...new Set(starts.flatMap((columns) => columns?.[column].slice(1) ?? []))].map((unit) => [unit, `b${row}-${column}-${unit}`])));
+                // A cell that a selection takes all of on its way to another cell is selected as a whole.
+                const isSelected = cells.map((content) => Boolean(content) && marks.some(({ from, to }) => from < to && from <= content!.span.from && to >= content!.span.to && (from < content!.cell.room.from || to > content!.cell.room.to)));
+                const html = cells.map((content, column) => `<div class="cell${isSelected[column] ? ' all' : ''}"><div class="text" style="text-align: ${alignments[column]}">${content ? writeCell(content, breaks[column], isSelected[column]) : ''}</div></div>`).join('');
+                // The rules for the row at one width. A row of one line with its text in the middle needs none. The browser looks up a rule by the classes in its selector but not by those in an :is(), which it would try on every element.
+                const writeRules = (bucket: number) => {
+                    const layout = buckets[bucket].layout!;
+                    const top = findTextTop(layout, row) - (row === 0 ? 1 : 0);
+                    const broken = starts[bucket]!.flatMap((lines, column) => lines.slice(1).map((unit) => `.${breaks[column].get(unit)}`));
+                    return `${layout.heights[row] === lineHeight && top === findPlainTop(layout) ? '' : ` .r${row} { height: ${layout.heights[row]}px; --top: ${top}px; }`}${broken.length > 0 ? ` ${broken.join()} { display: block; &.gap { display: inline-block; width: 0; } }` : ''}`;
+                };
+                // The text of a cell is cut into pieces at every unit that starts a line at some width, so a piece stays on one line at every width.
+                const pieces = breaks.map((units) => [0, ...[...units.keys()].sort((a, b) => a - b)]);
+                return { html: `<div class="row r${row}">${html}</div>`, writeRules, starts, pieces, hasSelection: cells.some((content, column) => isSelected[column] || (content?.hasEnd && marks.some(({ from, to }) => from < to && from < content.cell.room.to && to > content.cell.room.from))) };
+            });
+
+            const line = 'color-mix(in srgb, currentColor 30%, transparent)';
+            // A bar for each > of a quote, because the picture covers the bars that the lines of the quote have.
+            const bars = [...prefix].flatMap((char, i) => (char === '>' ? [`<div class="bar" style="left: ${countColumns(prefix.slice(0, i), tabSize)}ch"></div>`] : [])).join('');
+            // A list item can start with the table, and the picture covers its bullet or number too.
+            const listMarks = [...prefix.matchAll(/(?:[-*+]|\d+[.)])(?=\s)/g)].map(({ 0: mark, index }) => `<div class="mark r0" style="left: ${countColumns(prefix.slice(0, index), tabSize) - indent}ch">${mark.length > 1 ? mark : '•'}</div>`).join('');
+            // The page of a picture is as wide as the text of the editor from the start of the table on, so that the page picks a layout by that width.
+            const page = `.page { container-type: inline-size; margin: 0 ${rightMargin}px 0 ${indent}ch; color: ${foreground}; font: ${fontSize}px ${fontFamily}; -webkit-font-smoothing: antialiased; }`;
+            const style = `
+                ${page}
+                .band { position: relative; height: 0; margin: 0 -${rightMargin}px 0 -${indent}ch; overflow: hidden; background: ${background}; }
+                .bar { position: absolute; top: 0; bottom: 0; border-left: 3px solid color-mix(in srgb, ${foreground} 55%, transparent); }
+                .table { position: absolute; left: ${indent}ch; right: ${rightMargin}px; }
+                .row { display: grid; box-sizing: border-box; height: ${lineHeight}px; grid-template-columns: var(--columns); width: max-content; overflow: hidden; border: solid ${line}; border-width: 0 1px 1px 0; }
+                .r0 { border-top-width: 1px; font-weight: bold; }
+                .mark { position: absolute; top: 1px; padding-top: var(--top); font-weight: normal; color: ${muted}; }
+                .cell { border-left: 1px solid ${line}; padding: var(--top) var(--space) 0; overflow: hidden; }
+                .text { white-space: pre; }
+                .code { background: color-mix(in srgb, ${foreground} 8%, transparent); border-radius: 3px; }
+                .all, .sel { background: ${selection}; }
+                .sel { display: inline-block; }
+                .away .all, .away .sel { background: ${inactiveSelection}; }
+                b { display: inline-block; width: 1ch; font-weight: inherit; text-align: center; }
+                .wide { width: 2ch; }
+                i { height: 0; overflow: hidden; font-style: inherit; }`;
+            const blink = { blink: 'blink 1s step-end infinite', smooth: 'fade 0.5s ease-in-out infinite alternate', phase: 'fade 0.5s ease-in-out infinite alternate', expand: 'fade 0.5s ease-in-out infinite alternate' }[cursorBlinking] ?? 'none';
+            const caretStyle = `
+                ${page}
+                .page { position: relative; height: 100%; }
+                u { display: none; position: absolute; width: ${cursorWidth}px; background: ${cursor}; animation: ${blink}; }
+                @keyframes blink { 50% { opacity: 0; } }
+                @keyframes fade { 0%, 20% { opacity: 1; } 60%, 100% { opacity: 0; } }`;
+
+            // The narrowest editor that draws the table. A line of the editor can start at more places of the source there than in any wider one.
+            const narrowest = buckets.find(({ layout }) => layout);
+            const encode = (page: string, attributes: string) => `url("data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" ${attributes}>${page}</div></foreignObject></svg>`).toString('base64')}")`;
+
+            const drawPart = (part: number) => {
+                const first = part * PART_SIZE;
+                const last = Math.min(first + PART_SIZE, contents.length) - 1;
+                const spans = buckets.map(({ counts, ends, layout }) => layout && { top: (ends[first] - counts[first]) * lineHeight, bottom: ends[last] * lineHeight });
+                // The rows share their height, so over the lines of these rows there can be others.
+                let [from, to] = [first, last];
+                for (const [i, { layout }] of buckets.entries()) {
+                    if (!layout) continue;
+                    from = Math.min(from, layout.tops.findIndex((top, row) => top + layout.heights[row] > spans[i]!.top));
+                    while (layout.tops[to + 1] < spans[i]!.bottom) to++;
+                }
+                const shown = contents.slice(from, to + 1).map((_cells, i) => readRow(from + i));
+                const layouts = writeLimits(mergeBuckets(buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - 1}px; --top: ${findPlainTop(layout)}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`), limitPage));
+                const body = `<style>${escapeXml(style + layouts)}</style><div class="page"><div class="band">${bars}<div class="table">${from === 0 ? listMarks : ''}${shown.map(({ html }) => html).join('')}</div></div></div>`;
+                // While the editor is not the place that keys go to, a selection is pale.
+                const away = shown.some(({ hasSelection }) => hasSelection) ? ` .view-overlays:not(.focused) & { background-image: ${encode(body, 'class="away"')}; }` : '';
+                // The lines of each row and the lines above it in the picture, which styleRowPicture reads. The picture is as tall as the rows can get, and the page in it fills only the lines that they take at its width.
+                const slices = writeLimits(mergeBuckets(buckets.map(({ counts, ends, layout }) => layout && counts.slice(first, last + 1).map((count, i) => `--o${i}: ${ends[first + i] - count - ends[first] + counts[first]}; --n${i}: ${count};`).join(' '))));
+                const height = sourceLines.slice(first, last + 1).flat().reduce((sum, lines) => sum + lines[minColumns - 1], 0) * lineHeight;
+                return `.cdr:is(<part ${id} ${part}>):not(&) { background-image: ${encode(body, '')}; background-size: 100% ${height}px;${slices}${away} } .view-overlays:has(<part ${id} ${part}>):not(&) { container-type: inline-size; }`;
+            };
+
+            // A piece whose source is in this line of the editor as a whole, at every width of the bucket, and so in no other line of the row.
+            const findPiece = (row: number, line: number, bucket: number) => {
+                const { from, lines: [source] } = table.rows[row];
+                const breakSource = createSourceBreaker(source, tabSize);
+                const [narrow, wide] = [buckets[bucket].columns, (buckets[bucket + 1]?.columns ?? maxColumns + 1) - 1].map((columns) => breakSource(findWrapColumn(columns)));
+                const lineFrom = text.lastIndexOf('\n', from - 1) + 1;
+                for (const [column, pieces] of readRow(row).pieces.entries()) {
+                    const units = contents[row][column]?.units ?? [];
+                    const piece = pieces.findIndex((first, k) => units.length > 0 && units[first].at >= lineFrom + wide[line] && units[(pieces[k + 1] ?? units.length) - 1].end <= lineFrom + (narrow[line + 1] ?? source.length));
+                    if (piece >= 0) return `<piece ${column} ${piece}>`;
+                }
+                return undefined;
+            };
+
+            const drawRow = (row: number) => {
+                const cells = contents[row];
+                // The source of a piece is the click target for it, and each width says where the pieces are.
+                const { starts, pieces } = readRow(row);
+                // The columns in front of each unit of each cell.
+                const positions = cells.map((content) => (content?.units ?? []).reduce((sums, { width }) => [...sums, sums.at(-1)! + width], [0]));
+                const lastCell = cells.filter(Boolean).length - 1;
+                const bucketPlaces: (string | undefined)[] = [];
+                // The cursors of the row, each in front of a unit of its cell, and where the picture of the cursors draws them at each width: as far below the top of the lines of the row as top says, and as far above their bottom as bottom says.
+                const carets = cells.flatMap((content, column) => (content?.hasEnd ? findCarets(content.cell, content.units).map((slot) => ({ column, slot })) : []));
+                const caretSpots: ({ top: number; bottom: number; left: string; height: number }[] | undefined)[] = [];
+                // The lines of the editor whose middle is close to the middle of a line of text with a cursor, at each width.
+                const openLines: (string | undefined)[] = [];
+                // What depends on the widths of the columns alone: the lines of text, and where the columns and the pieces are from left to right.
+                const readShape = remember((shape) => {
+                    const { widths, padding } = buckets[shape].layout!;
+                    // The last cell of the row reaches to the right end of the editor.
+                    const lefts = [...widths, 0].map((_width, column) => `--l${column}: ${column > lastCell ? '200000px' : `calc(${indent + widths.slice(0, column).reduce((sum, width) => sum + width + padding, 0)}ch + ${column}px)`};`);
+                    // The units of a line of text of a cell that are drawn, the columns that stay free beside them, and how many of those the alignment puts in front.
+                    const measureLine = (column: number, line: number) => {
+                        const units = cells[column]!.units;
+                        const cellStarts = starts[shape]![column];
+                        const start = cellStarts[line];
+                        let end = cellStarts[line + 1] ?? units.length;
+                        // The spaces in front of a line break are not drawn.
+                        if (line + 1 < cellStarts.length) while (end > start && units[end - 1].isSpace) end--;
+                        // A line that is too wide for its column starts at the left edge.
+                        const free = Math.max(0, widths[column] - (positions[column][end] - positions[column][start]));
+                        return { start, end, free, shift: { left: 0, center: free / 2, right: free }[alignments[column]] };
+                    };
+                    const findLine = (column: number, unit: number) => starts[shape]![column].filter((start) => start <= unit).length - 1;
+                    const piecePlaces = starts[shape]!.flatMap((cellStarts, column) => {
+                        const content = cells[column];
+                        const units = content?.units ?? [];
+                        if (units.length === 0) return [];
+                        return pieces[column].flatMap((piece, k) => {
+                            const line = findLine(column, piece);
+                            const { start, free, shift } = measureLine(column, line);
+                            const isLast = (pieces[column][k + 1] ?? units.length) === (cellStarts[line + 1] ?? units.length);
+                            // Where the piece is, as one number: twice the columns in front of it on its line, then whether it starts and whether it ends its line and whether that line is the first and the last of the cell, then its line. The first line of a cell reaches up to the top of the row, and the last line down to its bottom. styleTarget reads them.
+                            const place = ((((line * 2 + Number(line + 1 === cellStarts.length)) * 2 + Number(line === 0)) * 2 + Number(isLast)) * 2 + Number(piece === start)) * 4096 + (positions[column][piece] - positions[column][start] + shift) * 2;
+                            // The columns that stay free behind the line of the piece.
+                            const room = column === lastCell ? 30000 : free - shift;
+                            return [`--v${column}-${k}: ${place};`, ...(isLast && room > 0 ? [`--w${column}-${k}: ${room};`] : [])];
+                        });
+                    });
+                    return { places: `--pad: ${padding / 2}; ${[...lefts, ...piecePlaces].join(' ')}`, measureLine, findLine };
                 });
+                for (const [i, { counts, ends, layout, shape }] of buckets.entries()) {
+                    if (!layout) continue;
+                    const { places, measureLine, findLine } = readShape(shape);
+                    const { widths, padding } = layout;
+                    const height = counts[row] * lineHeight;
+                    const top = ends[row] * lineHeight - height;
+                    const textTop = findTextTop(layout, row);
+                    const rowTop = layout.tops[row] - top;
+                    // What a click target needs to find its place: how many pixels the lines of the row reach above the last of them, where the row is below their top, where each column starts, and where each piece is. The browser checks every element of the row against every rule of the row, so each width has one rule for all of these.
+                    bucketPlaces[i] = `--n: ${height - lineHeight}; --tt: ${rowTop}px; --g: ${layout.heights[row]}px; --y: ${textTop}px; --h: ${layout.lineHeight}px; ${places}`;
+                    caretSpots[i] = carets.map(({ column, slot }) => {
+                        const line = findLine(column, slot);
+                        const { start, end, shift } = measureLine(column, line);
+                        const top = rowTop + textTop + line * layout.lineHeight;
+                        // The text of a cell starts behind the lines to the left of the columns up to its own, and behind half the space between two columns.
+                        const columns = widths.slice(0, column).reduce((sum, width) => sum + width + padding, 0) + padding / 2 + shift + positions[column][Math.min(slot, end)] - positions[column][start];
+                        return { top, bottom: height - top, left: `calc(${columns}ch + ${column + 1}px)`, height: layout.lineHeight };
+                    });
+                    openLines[i] = [...new Set(carets.flatMap(({ column, slot }) => {
+                        const middle = rowTop + textTop + (findLine(column, slot) + 0.5) * layout.lineHeight;
+                        const below = Math.round((middle - half) / lineHeight);
+                        const index = top / lineHeight + below;
+                        const other = ends.findIndex((end) => end > index);
+                        if (Math.abs(below * lineHeight + half - middle) > layout.lineHeight / 4 || index < 0 || other === -1) return [];
+                        // A line of the editor has no name. It is known by the row whose source it holds, by the target for a whole row that the first and the last line of a row hold, and by a piece where there are several lines in between.
+                        const source = `> span > <row ${id} ${other}>`;
+                        if (counts[other] === 1) return [`:has(${source})`];
+                        if (index === ends[other] - counts[other]) return [`:has(${source}<start>)`];
+                        if (index === ends[other] - 1) return [`:has(${source}<end>)`];
+                        if (counts[other] === 3) return [`:has(${source}):not(:has(> span > :is(<start>, <end>)))`];
+                        const piece = findPiece(other, index - ends[other] + counts[other], i);
+                        return piece ? [`:has(${source}${piece})`] : [];
+                    }))].map((line) => `.view-lines:active .view-line${line}:not(&)::before`).join() || undefined;
+                }
+
+                // The text of a row can be drawn above or below the lines of its source, so the picture of the cursors is as tall as it takes to hold them at every width. While the editor is not the place that keys go to, no cursor is drawn.
+                const drawCarets = (edge: 'top' | 'bottom') => {
+                    const spots = caretSpots.map((bucket) => bucket?.map(({ top, bottom, left, height: caretHeight }) => ({ top: edge === 'top' ? top : -bottom, left, height: caretHeight })));
+                    const first = Math.min(...spots.flatMap((bucket) => bucket ?? []).map(({ top }) => top));
+                    const last = Math.max(...spots.flatMap((bucket) => bucket ?? []).map((spot) => spot.top + spot.height));
+                    const places = writeLimits(mergeBuckets(spots.map((bucket) => bucket?.map(({ top, left, height: caretHeight }, caret) => `.c${caret} { display: block; left: ${left}; top: ${top - first}px; height: ${caretHeight}px; }`).join(' ')), limitPage));
+                    const picture = encode(`<style>${escapeXml(caretStyle + places)}</style><div class="page">${carets.map((_caret, caret) => `<u class="c${caret}"></u>`).join('')}</div>`, 'style="height: 100%"');
+                    return `z-index: 2; pointer-events: none; left: 0 !important; width: 100% !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% 100% no-repeat; .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+                };
+
+                const { from, lines } = table.rows[row];
+                const lineFrom = text.lastIndexOf('\n', from - 1) + 1;
+                const lineStarts = narrowest ? findLineStarts(lines[0], findWrapColumn(narrowest.columns), tabSize) : [];
+                const targets: ClickTarget[] = [];
+                const addTarget = (start: number, end: number, key: string) => targets.push({ from: start - from, to: end - from, key });
+                for (const [column, content] of cells.entries()) {
+                    if (!content) continue;
+                    const { units } = content;
+                    // A cell without text is one box.
+                    if (units.length === 0) addTarget(content.span.from, content.span.from, `cell ${column}`);
+                    else pieces[column].forEach((first, k) => {
+                        const next = pieces[column][k + 1] ?? units.length;
+                        // The stretches of source that are drawn, each with the columns in front of it in the piece.
+                        const parts = units.slice(first, next).flatMap(({ at, end, width, target }, i) => {
+                            const q = positions[column][first + i] - positions[column][first];
+                            if (target === 'halves') return [{ from: at, to: at + 1, q, key: `front ${width}` }, { from: end - 1, to: end, q: q + width / 2, key: `back ${width}` }];
+                            return [{ from: at, to: end, q, key: target === 'box' ? `box ${width}` : undefined }];
+                        });
+                        const [pieceFrom, pieceTo] = [parts[0].from, parts.at(-1)!.to];
+                        // The symbols that are hidden in front of the text of a piece belong to the piece, and so do the ones behind the text of the cell.
+                        const source = { from: k === 0 ? content.span.from : units[first - 1].end, to: next === units.length ? content.span.to : pieceTo };
+                        // The hidden symbols of the piece, each with the columns in front of it in the piece.
+                        const symbols = Array.from({ length: next - first + 1 }, (_unit, i) => ({ from: i === 0 ? source.from : units[first + i - 1].end, to: first + i === next ? source.to : units[first + i].at, q: positions[column][first + i] - positions[column][first] })).filter((symbol) => symbol.from < symbol.to);
+                        // The last character of the symbol behind the text of a cell takes the clicks in the room behind the text, so that they land behind the symbol.
+                        const closing = next === units.length ? symbols.find((symbol) => symbol.from === pieceTo) : undefined;
+                        // VS Code takes a click to the nearest place that it can measure, so the place behind the text of a cell must measure where the text ends, and the ones after it nowhere. The character behind the text, a space or a pipe, belongs to the piece as well for that, and the rest up to the next cell is gone. Behind a hidden symbol that is only needed where the next cell follows right behind the pipe.
+                        const hasNext = next === units.length && (closing ? cells[column + 1]?.span.from === source.to + 1 : /[ \t|]/.test(text[source.to] ?? ''));
+                        addTarget(source.from, hasNext ? source.to + 1 : source.to, `piece ${column} ${k}`);
+                        if (hasNext) {
+                            addTarget(source.to, source.to + 1, `symbol ${(positions[column][next] - positions[column][first]) * 2}`);
+                            const nextCell = cells[column + 1]?.span.from ?? 0;
+                            if (source.to + 1 < nextCell) addTarget(source.to + 1, nextCell, 'rest');
+                        }
+                        if (k === 0 && cells[column - 1]?.span.to === source.from - 1) addTarget(source.from, symbols[0]?.from === source.from ? source.from + 1 : parts[0].to, `next ${column}`);
+                        for (const symbol of symbols) {
+                            const length = symbol.to - symbol.from;
+                            const end = symbol === closing ? symbol.to - 1 : symbol.to;
+                            if (symbol.from < end) addTarget(symbol.from, symbol.from + 1, `symbol ${symbol.q * 2}${length === 1 ? ' 1' : ''}`);
+                            if (symbol.from + 1 < end) addTarget(symbol.from + 1, end, 'rest');
+                            if (symbol === closing) for (const key of ['text', 'last', `end ${length}`]) addTarget(end, symbol.to, key);
+                        }
+                        // The source is laid out from the left edge of its line of the editor, and an extension cannot know where VS Code breaks that line. A marker starts the layout anew with the columns that are in front of it in the piece, so there is one at the start of the piece and at every place where a line of the editor can start.
+                        const markers = new Map([[pieceFrom, 0]]);
+                        for (let place = pieceFrom + 1; place < pieceTo; place++) {
+                            if (!lineStarts[place - lineFrom]) continue;
+                            const part = parts.find((candidate) => candidate.to > place)!;
+                            markers.set(Math.max(place, part.from), part.q + Math.max(0, place - part.from));
+                        }
+                        if (closing && Array.from({ length: closing.to - pieceTo }, (_place, i) => pieceTo + i).some((place) => lineStarts[place - lineFrom])) markers.set(closing.to - 1, closing.q);
+                        for (const [place, q] of markers) addTarget(place, place, `marker ${q * 2}`);
+                        let stretchFrom = pieceFrom;
+                        for (const { at, end, target } of units.slice(first, next)) if (target === 'halves' && at + 1 < end - 1) addTarget(at + 1, end - 1, 'rest');
+                        for (const [i, part] of parts.entries()) {
+                            if (part.key) addTarget(part.from, part.to, part.key);
+                            if (symbols.some((symbol) => symbol.to === part.from)) addTarget(part.from, part.to, 'behind');
+                            if (parts[i + 1]?.from === part.to) continue;
+                            addTarget(stretchFrom, part.to, 'text');
+                            stretchFrom = parts[i + 1]?.from ?? pieceTo;
+                        }
+                        // The last character of the piece that is not a space reaches to the right edge of the cell where the piece ends its line, and the spaces behind it take no room there.
+                        let last = next - 1;
+                        while (last >= first && units[last].isSpace) last--;
+                        if (last >= first && !closing) addTarget(units[last].target === 'box' ? units[last].at : units[last].end - 1, units[last].end, 'last');
+                        if (last + 1 < next && next < units.length) addTarget(units[last + 1].at, units[next - 1].end, 'gap');
+                    });
+                }
+                // The targets say where they are from the top of the lines of the row. The last line of the row is not moved there, so its targets start further up: styleLines makes that line one pixel tall and the others none, and a percent is of that height. The lines between the first and the last are tied to the pictures of the row (--at, --ab). They are in place while the mouse is on the row or a button of it is down, and while the row holds a cursor, whose place VS Code measures in its line: styleLines says how.
+                const places = `--t: calc(var(--tt) - 100% * var(--n));${writeLimits(mergeBuckets(bucketPlaces))}`;
+                const lineStyle = `.view-line:has(&) { --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')};${cells.some((content) => content?.hasEnd) ? ' --place: fixed;' : ''} }
+                    .view-lines:is(:active, :has(> .view-line:hover > span > &)) .view-line:has(> span > &) { --place: fixed; }`;
+                return { places, lineStyle, carets: carets.length > 0 && narrowest ? { fromTop: drawCarets('top'), fromBottom: drawCarets('bottom'), drag: writeLimits(mergeBuckets(openLines).map(({ limit, value }) => ({ limit, value: `${value} { visibility: hidden; transition-delay: 60ms; }` }))) } : undefined, targets };
+            };
+            return { source, columns: columnsNow, drawRow, drawPart };
+
+            function writeCell({ cell, hasEnd, units }: { cell: TableCell; hasEnd: boolean; units: Unit[] }, breaks: Map<number, string>, isSelected: boolean): string {
+                const { room } = cell;
+                const selected = hasEnd && !isSelected ? marks.filter(({ from, to }) => from < to && from < room.to && to > room.from).map(({ from, to }) => [findSlot(units, Math.max(from, room.from)), findSlot(units, Math.min(to, room.to))]) : [];
+                // The spaces in front of a line break take no room.
+                const gaps = new Map<number, string>();
+                for (const [unit, name] of breaks) for (let space = unit - 1; space >= 0 && units[space].isSpace; space--) gaps.set(space, name);
+                let html = '';
+                let style: string | undefined;
+                let isSelecting = false;
+                const closeSelection = () => {
+                    if (isSelecting) html += '</span>';
+                    isSelecting = false;
+                };
+                const closeStyle = () => {
+                    closeSelection();
+                    if (style) html += '</span>';
+                    style = undefined;
+                };
+                for (let slot = 0; slot <= units.length; slot++) {
+                    const unit = units[slot];
+                    const nextStyle = unit && `${unit.isCode ? ' class="code"' : ''}${unit.css && ` style="${escapeXml(unit.css)}"`}`;
+                    if (breaks.has(slot)) closeSelection();
+                    if (nextStyle !== style) closeStyle();
+                    if (breaks.has(slot)) html += `<i class="${breaks.get(slot)}"></i>`;
+                    if (!unit) break;
+                    if (nextStyle && !style) html += `<span${nextStyle}>`;
+                    style = nextStyle;
+                    const isSelected = selected.some(([from, to]) => from <= slot && slot < to);
+                    // A selected stretch is a box as tall as its line, so that the lines of a selection touch.
+                    if (isSelected && !isSelecting) html += '<span class="sel">';
+                    else if (!isSelected) closeSelection();
+                    isSelecting = isSelected;
+                    html += gaps.has(slot) ? `<i class="${gaps.get(slot)} gap">${unit.html}</i>` : unit.html;
+                }
+                closeStyle();
+                return html;
             }
 
-            return contents.map((cells, row) => {
-                const line = 'color-mix(in srgb, currentColor 30%, transparent)';
-                const style = `
-                    .page { container-type: inline-size; margin: 0 ${rightMargin}px 0 ${indent}ch; color: ${foreground}; font: ${fontSize}px ${fontFamily}; -webkit-font-smoothing: antialiased; }
-                    .row { box-sizing: border-box; background: ${background}; grid-template-rows: 1fr auto 1fr; width: max-content; max-width: 100%; overflow: hidden; border: solid ${line}; border-width: ${row === 0 ? 1 : 0}px 1px 1px 0; ${row === 0 ? 'font-weight: bold;' : ''} }
-                    .cell { grid-row: 1 / 4; grid-template-rows: subgrid; padding: 0 1ch; border-left: 1px solid ${line}; }
-                    .text { grid-row: 2; min-width: 0; overflow-wrap: anywhere; }
-                    .code { background: color-mix(in srgb, ${foreground} 8%, transparent); border-radius: 3px; }
-                    ${styles[row]}`;
-                const body = alignments.map((alignment, column) => `<div class="cell"><div class="text" style="text-align: ${alignment}">${cells[column]?.html ?? ''}</div></div>`).join('');
-                const height = sourceLines[row].reduce((sum, line) => sum + line[minColumns - 1], 0) * lineHeight;
-                const draw = (edge: 'top' | 'bottom') => {
-                    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="display: grid; height: 100%; align-items: ${edge === 'top' ? 'start' : 'end'}"><style>${escapeXml(style)}</style><div class="page"><div class="row">${body}</div></div></div></foreignObject></svg>`;
-                    // Being in front covers the marks that a search leaves on the hidden source. The picture also reaches over the lines around its row, so clicks must pass through it.
-                    return `z-index: 1; pointer-events: none; left: 0 !important; width: 100% !important; top: ${edge === 'top' ? 0 : lineHeight - height}px; height: ${height}px !important; background: url("data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}") 0 0 / 100% 100% no-repeat`;
-                };
-                return { fromTop: draw('top'), fromBottom: draw('bottom') };
-            });
+            // The places in front of the units of a cell where a cursor is.
+            function findCarets({ room }: TableCell, units: Unit[]): number[] {
+                return marks.filter(({ active }) => room.from <= active && active <= room.to).map(({ active }) => findSlot(units, active));
+            }
+
+            function findSlot(units: Unit[], offset: number): number {
+                const slot = units.findIndex(({ at }) => at >= offset);
+                return slot < 0 ? units.length : slot;
+            }
         }
 
-        function renderCell({ from, to, inside }: TableCell): { html: string; units: CellUnit[] } {
-            const colors = tokens.map((token) => ({ ...token, from: token.from + table.from, to: token.to + table.from })).filter((token) => token.from < to && token.to > from);
+        function readCell(cell: TableCell, { from, to }: Span, touching: Span[], rowColors: CodeToken[]): Unit[] {
+            const { inside } = cell;
+            const spans = touching.map((cursor) => growToSymbols(cursor, inside));
+            const isTouched = (span: Span) => spans.some((cursor) => cursor.from <= span.to && cursor.to >= span.from);
+            // What a cursor touches shows as it is written.
+            const drawn = inside.filter(({ source }) => !source || !isTouched(source));
+            const colors = rowColors.filter((token) => token.from < to && token.to > from);
             const edges = [...new Set([from, to, ...[...inside, ...colors].flatMap((span) => [span.from, span.to])])].filter((edge) => edge >= from && edge <= to).sort((a, b) => a - b);
-            const units: CellUnit[] = [];
-            let html = '';
-            let previous = ' ';
+            const units: Unit[] = [];
             for (const [i, start] of edges.slice(0, -1).entries()) {
-                const around = inside.filter((markup) => markup.from <= start && start < markup.to);
+                const around = drawn.filter((markup) => markup.from <= start && start < markup.to);
+                const has = (kind: string) => around.some((markup) => markup.kind === kind);
                 const formulaMarkup = around.find(({ kind }) => kind === 'formula');
-                const formula = formulaMarkup && renderFormula?.(formulaMarkup.tex!, false);
+                const formula = formulaMarkup && formulas?.render(formulaMarkup.tex!, false);
                 if (formula) {
-                    if (formulaMarkup.from !== start) continue;
-                    const { css, width, depth } = formatInlineFormula(formula, 1, (metrics.lineHeight - 3) / metrics.fontSize);
-                    // A row cuts off what hangs out of it, so a formula that reaches far below its line moves up.
-                    html += `<span style="${escapeXml(css)} position: relative; top: ${Math.min(0, 0.25 - depth)}em"></span>`;
-                    // A column is about 0.6 em in the fonts people use for code.
-                    units.push({ width: Math.ceil(width / 0.55) });
+                    if (formulaMarkup!.from !== start) continue;
+                    const { css, width, height, depth } = formatInlineFormula(formula, Infinity);
+                    // A column is about 0.6 em in the fonts people use for code. A formula that is taller than a line shrinks to it, and one that is a little wider than its columns shrinks to them, which leaves less empty space next to it.
+                    const columns = Math.ceil((Math.min(1, metrics.lineHeight / metrics.fontSize / height) * width / 0.6) * 0.95);
+                    const size = `min(1em, var(--room) / ${height}, ${columns}ch / ${width})`;
+                    // A row cuts off what hangs out of it, so a formula that reaches far above or below its line moves into the row. The middle of a line is about 0.35 em above the bottom of its letters.
+                    const top = `max(${height - depth} * ${size} - var(--room) / 2 - 0.35em, min(0px, var(--room) / 2 - 0.35em - ${depth} * ${size}))`;
+                    units.push({ at: start, end: formulaMarkup!.to, width: columns, target: 'halves', html: `<b style="width: ${columns}ch; position: relative; top: ${top}"><span style="font-size: ${size}; ${escapeXml(css)}"></span></b>`, css: '', isCode: false });
                     continue;
                 }
-                if (around.some(({ kind }) => kind === 'hidden')) continue;
-                const has = (kind: string) => around.some((markup) => markup.kind === kind);
+                if (around.some((markup) => markup.kind === 'image' && markup.from === start)) units.push({ at: start, end: start + 2, width: 2, target: 'text', html: '<b>▣</b> ', css: `color: ${link}`, isCode: false });
+                if (has('hidden')) continue;
+                // A row is as tall as its source, which a line break does not change, so it shows as a sign.
+                if (has('lineBreak')) {
+                    const { from: at, to: end } = around.find(({ kind }) => kind === 'lineBreak')!;
+                    if (at === start) units.push({ at, end, width: 2, target: 'halves', html: '<b class="wide">↵</b>', css: 'opacity: 0.55', isCode: false });
+                    continue;
+                }
                 // Many themes make quotes a gray that is hard to read.
                 const color = table.isInQuote && around.length === 0 ? undefined : colors.find((token) => token.from <= start && start < token.to);
                 const css = [
@@ -123,29 +612,132 @@ export function createTableRenderer({ foreground, background, link, highlight }:
                     (has('emphasis') || color?.isItalic) && 'font-style: italic',
                     (has('link') || has('strikethrough')) && `text-decoration: ${has('link') ? 'underline' : ''} ${has('strikethrough') ? 'line-through' : ''}; text-underline-offset: 0.2em`,
                 ].filter(Boolean).join('; ');
-                const content = `${around.some((markup) => markup.kind === 'image' && markup.from === start - 2) ? '▣ ' : ''}${text.slice(start, edges[i + 1]).replaceAll('\\|', '|')}`;
-                let breakable = '';
-                for (const char of content) {
-                    const canBreakAfter = char === '/' || char === '-';
-                    units.push({ width: measureCharacter(char), isSpace: /\s/.test(char), canBreakAfter });
-                    // The browser would also break a line at other signs, which the count of lines does not expect. A word joiner stops that.
-                    if (/[^\s/-]/.test(previous) && (isSign(previous) || isSign(char))) breakable += '\u2060';
-                    breakable += escapeXml(char) + (canBreakAfter ? '<wbr/>' : '');
-                    previous = char;
+                for (const { segment, index } of segmenter.segment(text.slice(start, edges[i + 1]))) {
+                    const at = start + index;
+                    // A pipe with a backslash in front is a pipe in the text of the cell.
+                    if (segment === '\\' && text[at + 1] === '|' && !isTouched({ from: at, to: at + 2 })) continue;
+                    const width = measureCharacter(segment);
+                    const isSpace = /^\s+$/.test(segment);
+                    // Only the letters and signs of English are sure to be one column wide, so every other character gets a box of its width.
+                    const isPlain = /^[!-~]$/.test(segment);
+                    const html = isSpace ? ' ' : isPlain ? escapeXml(segment) : `<b${width === 2 ? ' class="wide"' : ''}>${escapeXml(segment)}</b>`;
+                    // The spaces around the text of a cell are only read while an end of a selection is among them. They take room as text does, so that the cursor shows among them.
+                    const isOuterSpace = isSpace && (at < cell.from || at >= cell.to);
+                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: segment === '/' || segment === '-' || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
                 }
-                html += `<span${has('inlineCode') ? ' class="code"' : ''}${css && ` style="${escapeXml(css)}"`}>${breakable}</span>`;
             }
-            return { html, units };
+            return units;
         }
     };
 }
 
-function measureSize(rows: DrawnRow[]): number {
-    return rows.reduce((sum, { fromTop, fromBottom }) => sum + fromTop.length + fromBottom.length, 0);
+// The CSS for what is over the first or the last line of a row: the stretch of the picture of its part that lies over the lines of the row (--n), below the ones above it (--o). VS Code draws only what belongs to a line in view, so together the two keep the lines covered while one end of the row is scrolled out. Being in front covers the real cursor and the marks that a search leaves on the hidden source, and clicks pass through. The name is for the lines of the row that styleLines ties to the picture.
+export function styleRowPicture(id: number, row: number, edge: 'top' | 'bottom', lineHeight: number): string {
+    const [lines, above] = [`var(--n${row % PART_SIZE}, 0)`, `var(--o${row % PART_SIZE}, 0)`];
+    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: 100% !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat;${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
 }
 
-function isSign(char: string): boolean {
-    return /[!-/:-@[-`{-~\u2010-\u2027\u2030-\u205e]/.test(char);
+// Of two pictures that draw the same, the one from the last line of a row is there only while the one from its first line, <top>, is out of view.
+const HIDE_SECOND = '.view-overlays:has(<top>) & { display: none; }';
+
+function nameAnchor(id: number, row: number, edge: 'top' | 'bottom'): string {
+    return `--markdown-table-${id}-${row}-${edge}`;
+}
+
+// The CSS of one kind of click target, and the rules that it needs outside of its own elements, which name the kind and the marker at the start of a piece. The source of a cell is its own click target: the row moves its lines of the editor to the top of its picture, and each stretch of source that is drawn lies invisibly over its drawn text, where VS Code finds the character under the mouse. A stretch gets from its row where the row and the columns are (--t, --g, --y, --h, --pad, --l, --f, --b, --m), and from its piece where the piece is (--v, which the row writes as one number, and --w for the columns that stay free behind its line).
+export function styleTarget(key: string): { source?: string; before?: string; rules?: (target: string, nameTarget: (key: string) => string) => string } {
+    const [kind, ...numbers] = key.split(' ');
+    const [first, second] = numbers.map(Number);
+    const read = (divisor: number, size: number) => `mod(round(down, calc(var(--v) / ${divisor}), 1), ${size})`;
+    const [isStart, isLast, isOnFirst, isOnLast] = [read(4096, 2), read(8192, 2), read(16384, 2), read(32768, 2)];
+    // The rules apply only where the row is drawn, which the row says in --d. A rule that changes a stretch of text names its line too, so that it counts for more than the rule for all text.
+    const drawn = (css: string) => `@container style(--d: block) { ${css} }`;
+    const change = (css: string) => drawn(`.view-line > span > &:not(:empty) { ${css} }`);
+    switch (kind) {
+        // A stretch of drawn source. It is a box of its own on the line of text of its piece, one pixel larger than the text to the left and at the bottom: a point on the edge between two boxes would hit neither as text. The mouse on it puts it in front of its neighbors.
+        case 'text': return {
+            source: drawn(`.view-line &:not(:empty) {
+                --isOnFirst: ${isOnFirst};
+                --line: round(down, calc(var(--v) / 65536), 1);
+                display: inline-block;
+                position: relative;
+                left: var(--x);
+                top: calc(var(--t) + (1 - var(--isOnFirst)) * var(--y) + var(--line) * var(--h));
+                height: 1lh;
+                margin: 0 calc(0px - var(--lp, 0px)) -1lh calc(-1px - var(--fp, 0px));
+                padding: 0 var(--lp, 0px) 0 calc(1px + var(--fp, 0px));
+                border: 0 !important;
+                background: none !important;
+                color: transparent !important;
+                font-size: var(--f) !important;
+                line-height: calc(var(--h) + 1px + var(--isOnFirst) * var(--y) + ${isOnLast} * (var(--g) - var(--y) - (var(--line) + 1) * var(--h)));
+                vertical-align: top;
+                z-index: 2;
+                clip-path: inset(0);
+                pointer-events: auto;
+                &:hover { z-index: 3; }
+            }`),
+            // The first stretch of a piece that starts its line reaches to the left edge of the cell.
+            rules: (target, nameTarget) => drawn(`${nameTarget('marker 0')} + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`),
+        };
+        // The whole source of a piece, drawn or not. The numbers are its column and its place among the pieces of its cell. Its text is drawn from --x on.
+        case 'piece': return { source: `--v: var(--v${first}-${second}); --w: var(--w${first}-${second}, 0); --l: var(--l${first}); --e: ${first === 0 ? '0px' : `var(--l${first})`}; --x: calc(var(--l) + 1px + (var(--pad) + mod(var(--v), 4096) / 2) * 1ch);` };
+        // The first character of a hidden symbol. VS Code takes a click to the nearest place that it can measure, so the place in front of a symbol measures where the symbol is in the drawn text, and not where its source is laid out. The numbers are twice the columns in front of the symbol in its piece, and whether the symbol is one character long: the place behind such a symbol is one more that VS Code can measure, and the two must not measure the same, so the symbol is almost a pixel to the left.
+        case 'symbol': return { source: change(`position: absolute; left: calc(var(--x) + ${first / 2}ch${second ? ' - 0.9px' : ''}); top: 0; width: 0; height: 0; overflow: hidden; font-size: var(--f) !important;`) };
+        // Source that a click must not land in, such as the other characters of a hidden symbol. VS Code cannot measure a place among them.
+        case 'rest': return { source: change('display: none;') };
+        // The last character of the hidden symbol behind the text of a cell, as a box of no width that reaches over the room behind the text as the last character of a piece does. It starts a little less than half a pixel inside the text, so that a pixel belongs to the last character of the text when most of it is on that character. A click in the box is behind the character of the symbol, which is behind the symbol. VS Code takes such a click back to the place in front of the character when that place measures at the click or to the right of it, so the character is to the left of the box. The number is the length of the symbol. A character that is the whole symbol is a little more than a pixel to the left, because the place in front of it is the place behind the text, and the last character of a longer symbol is far to the left.
+        case 'end': return { source: change(`width: 0; margin-left: -0.4px; padding-left: 0; overflow: hidden; letter-spacing: -1ch; text-indent: ${first === 1 ? '-1.25px' : '-99999px'};`) };
+        // The first drawn character behind a hidden symbol, half a pixel to the right, with its right edge where it was. A box reaches one pixel into the box to its left, and at a symbol that pixel is the last one of another place, so this box reaches only half a pixel: a pixel then belongs to the character that most of it is on. The half pixel also keeps the places in front of a symbol of one character and behind it apart: VS Code rounds what it measures to whole pixels, and on a line of plain English it moves a place by up to a pixel to where a letter of the normal width would be.
+        case 'behind': return { source: change('left: calc(var(--x) + 0.5px); clip-path: inset(0 0.5px 0 0);') };
+        // A place where the layout of the source starts anew. The number is twice the columns in front of the place in its piece.
+        case 'marker': return { before: `content: '\\A\\200B'; display: var(--i, none); padding-right: ${first / 2}ch; font-size: var(--f); vertical-align: top; white-space: pre;` };
+        // A character that may not be one column wide, in a box of the width that it has in the picture. The number is that width in columns.
+        case 'box': return { source: change(`display: inline-flex; justify-content: center; width: ${first}ch; overflow: hidden;`) };
+        // The first and the last character of the source of a formula, each as wide as half the formula, so that a click on a half puts the cursor on that side of the formula. The first character is stretched to the whole width of the formula, so a click on the half that shows is in front of it. The last one is far to the left, so a click is behind it. The number is the width of the formula in columns.
+        case 'front': return { source: change(`width: ${first / 2}ch; overflow: hidden; letter-spacing: ${first - 1}ch;`) };
+        case 'back': return { source: change(`width: 0; padding-right: calc(var(--lp, 0px) + ${first / 2}ch); overflow: hidden; text-indent: -99999px;`) };
+        // The last character of a piece that is not a space. Where the piece ends its line, it reaches to the right edge of the cell.
+        case 'last': return { source: change(`--lp: calc(${isLast} * min((var(--w) + var(--pad)) * 1ch, 99999px));`) };
+        // The first character of a cell right behind the pipe of the cell before it. The number is its column. VS Code takes a click to the nearest place that it can measure, so a click in the room behind the text of the cell before could land here. While the mouse is on that cell, the character is out of reach.
+        case 'next': return { source: '', rules: (target, nameTarget) => drawn(`.view-line > span > :is(${nameTarget('last')}, ${nameTarget(`cell ${first - 1}`)}):hover ~ ${target}:not(:empty):not(&) { left: -99999px; }`) };
+        // The spaces at the end of a piece. Where the piece ends its line, they are not drawn and take no room.
+        case 'gap': return { source: change(`max-width: calc((1 - ${isLast}) * 99999px); margin-left: calc((${isLast} - 1) * 1px); padding-left: calc((1 - ${isLast}) * 1px); overflow: hidden;`) };
+        // A cell without text, as a box over the whole cell at the place where its text would start. The number is its column.
+        case 'cell': {
+            const left = first === 0 ? '0px' : `var(--l${first})`;
+            return { before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
+        }
+        default: throw new Error(`No click target is called ${kind}.`);
+    }
+}
+
+// The CSS of a target for a whole row, which the first and the last line of every row hold as a box behind the whole drawn row. VS Code keeps only the lines in view, so the targets on the lines of a row that are scrolled out of view are missing, and a click on a character that is drawn in view finds this box instead. It puts the cursor one character inside that end of the source, where the extension sees it and scrolls to the row. The mouse on the box also tells the row to put its other lines in place.
+export function styleRowTarget(): string {
+    return 'display: var(--d, none); position: absolute; left: 0; top: var(--t); width: 100cqw; height: var(--g); z-index: 1; pointer-events: auto;';
+}
+
+// The rules for the lines of the editor that hold a part of a drawn row, which name the targets for whole rows at the start and at the end of a row. The click targets of a row say where they are from the top of the lines of the row. A line has no height and its text no size, so that only the targets take room in it. Only the targets take clicks, and they are in front of the lines of the editor that they reach over. VS Code takes a click to the right of the end of a line as a click on that end, and a line wider than the editor would make the editor scroll sideways, so the line is as wide as the editor.
+// The first and the last line of a row stay where they are. No rule can say how far below the first line a line in between is, so such a line is tied to the pictures of the row (--at, --ab), which come before every line in the page: the browser ties a line only to what comes before it, and VS Code adds the lines that scroll into view behind all others. The picture of the first line puts such a line at the top of the lines of the row. Where the first line is out of view, the picture of the last line puts it on the last line. The last line and the lines on it are one pixel tall, by which their targets know to start further up. The browser lays a line that is tied this way out again whenever anything in the editor changes, so it is tied only while the row asks for it (--place), and far above the editor otherwise. It keeps its place from left to right there, because VS Code measures where each line starts when it draws the line, and remembers that.
+// The targets in the cells are in front of the targets for whole rows. A line in between is in front as a whole, and in front of its neighbors while the mouse is on a target in it. During a drag a target for a whole row would pull the selection to its end of the row, so only the one that the mouse went down on stays.
+// VS Code looks for the cursor in the middle of the line of the editor that the mouse is on, which can be half a line above or below the mouse and so on another target. So every line of the editor in a drawn table has a strip across that middle, in front of all targets, where VS Code finds nothing and looks under the mouse instead. The strip is one whole pixel tall, because VS Code looks at whole pixels and the browser at parts of one, and a thinner strip would be in the way for one and not for the other. With the mouse on the strip VS Code would find nothing there either, so a strip that the mouse goes down on is gone until the button is up, and a moment longer, while VS Code looks again. During a drag the browser does not say what the mouse is on, and a drag along a strip would select nothing. So a moment after the mouse went down, a strip close to the middle of the line of text with the cursor goes away, which the row of the cursor says in a rule of its own: the selection follows the mouse on every pixel of that line, and leaves it a few pixels late on one side. Near the edge of a line of text the strip stays, because the selection would leave the line half a line late.
+export function styleLines(rowStart: string, rowEnd: string): string {
+    const edge = `:is(${rowStart}, ${rowEnd})`;
+    return `@container style(--d: block) {
+            .view-line > span:not(&) { display: inline-block; width: 100cqw; height: 0; position: absolute !important; top: 0 !important; bottom: auto !important; left: 0; font-size: 0; line-height: 0; pointer-events: none; }
+            .view-line > span:has(> ${rowEnd}):not(&) { height: 1px; }
+            .view-line > span:not(:has(> ${edge})):not(&) { height: calc(1px - min(1px, anchor-size(var(--at) height, 0px))); position: var(--place, absolute) !important; top: anchor(var(--at) top, calc(anchor(var(--ab) bottom, -99999px) - var(--b))) !important; left: anchor(var(--at) left, anchor(var(--ab) left, 0px)); z-index: 2; }
+            .view-line > span:not(:has(> ${edge})):has(> span:hover):not(&) { z-index: 3; }
+            .view-line:not(&)::before { content: ''; position: absolute; left: 0; top: var(--m); width: 100%; height: 1px; z-index: 4; pointer-events: auto; transition: visibility 0s 1ms; }
+            .view-line:active:not(:has(:active)):not(&)::before { visibility: hidden; transition-delay: 0s !important; }
+        }
+        .view-lines:active:not(&) span${edge}:not(:hover)::after { display: none; }`;
+}
+
+// Works out the answer for each number one time, when it is first asked for.
+function remember<Answer>(compute: (index: number) => Answer): (index: number) => Answer {
+    const answers: Answer[] = [];
+    return (index) => (answers[index] ??= compute(index));
 }
 
 function escapeXml(text: string): string {

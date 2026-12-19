@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { countCellLines, countSourceLines, layoutTable, measureCharacter } from '../src/features/markdown-editing/table-layout.ts';
+import { breakCellLines, countCellLines, countCutWords, countSourceLines, findLineStarts, layoutTable, measureCharacter, planWidths, shareWidths, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
 
 const split = (text: string) => [...text].map((char) => ({ width: measureCharacter(char), isSpace: char === ' ', canBreakAfter: char === '/' }));
 
@@ -20,6 +20,17 @@ test('wraps a line of source where VS Code does', () => {
     assert.equal(count('\taaaa bbbb cc', 9), 3);
 });
 
+test('finds every place where VS Code can start a line at a width or a wider one', () => {
+    const find = (line: string, column: number) => findLineStarts(line, column, 4).flatMap((isStart, place) => (isStart ? [place] : []));
+    assert.deepEqual(find('aa bb cc', 20), [3, 6]);
+    // A stretch without such a place breaks anywhere past the width.
+    assert.deepEqual(find('aa bbbbbb', 4), [3, 7, 8]);
+    // A pipe or a space stays on the line of what is in front of it.
+    assert.deepEqual(find('| a/b |', 20), [2, 4]);
+    // The lines after the first one are indented by a tab as well.
+    assert.deepEqual(find('\tbbbbbb', 8), [1, 5, 6]);
+});
+
 test('counts the lines of a cell at every width', () => {
     assert.deepEqual(countCellLines(split('ab cd'), 5), [4, 2, 2, 2, 1]);
     assert.deepEqual(countCellLines([{ width: 3 }], 3), [Infinity, Infinity, 1]);
@@ -27,14 +38,77 @@ test('counts the lines of a cell at every width', () => {
     assert.deepEqual(countCellLines(split('ab/cde'), 6), [6, 4, 2, 2, 2, 1]);
 });
 
-test('gives the room to the column that needs it, and shrinks the text only when that is not enough', () => {
-    const texts = [['name', 'what it does'], ['a', 'word '.repeat(30).trim()]];
-    const natural = [4, 149];
-    const lines = texts.map((row) => row.map((text, column) => countCellLines(split(text), natural[column])));
-    const roomy = layoutTable(lines, natural, [2, 2], 100, 12, 18);
-    assert.equal(roomy.fontScale, 1);
-    assert.equal(roomy.widths![0], 4);
-    assert.ok(lines[1][1][roomy.widths![1] - 1] <= 2);
-    assert.ok(layoutTable(lines, natural, [2, 2], 76, 12, 18).fontScale < 1);
-    assert.equal(layoutTable(lines, natural, [2, 1], 76, 12, 18).widths, undefined);
+test('breaks the lines of a cell where they were counted', () => {
+    assert.deepEqual(breakCellLines(split('ab cd ef'), 5), [0, 6]);
+    assert.deepEqual(breakCellLines(split('abcdefgh'), 3), [0, 3, 6]);
+    assert.deepEqual(breakCellLines(split('a/bc/d'), 3), [0, 2, 5]);
+    assert.deepEqual(breakCellLines([], 3), [0]);
+});
+
+const texts = [['name', 'what it does'], ['a', 'word '.repeat(30).trim()]];
+const natural = [4, 149];
+const lines = texts.map((row) => row.map((text, column) => countCellLines(split(text), natural[column])));
+
+test('plans the widths of the columns for the room there is', () => {
+    const chooseWidths = planWidths(lines, natural);
+    assert.deepEqual(chooseWidths(153), [4, 149]);
+    // The long cell takes two lines at 74 columns. It gets the rest of the room too, and a wide table does not shrink while the user types.
+    assert.deepEqual(chooseWidths(100), [4, 96]);
+    assert.deepEqual(chooseWidths(8), [4, 4]);
+    assert.deepEqual(planWidths([[countCellLines([{ width: 3 }], 3)]], [3])(2), undefined);
+});
+
+test('cuts a word in two only where that saves a line', () => {
+    assert.deepEqual(countCutWords(split('ab 漢 cdef'), 5), [3, 1, 1, 0, 0]);
+    const rows = [['topic', 'notes'], ['budget', 'word '.repeat(12).trim()]];
+    const widths = [6, 59];
+    const cells = rows.map((row) => row.map((text, column) => countCellLines(split(text), widths[column])));
+    const cutWords = widths.map((width, column) => rows.map((row) => countCutWords(split(row[column]), width)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])));
+    // Four lines with the word cut, or five with the word as it is.
+    assert.deepEqual(planWidths(cells, widths)(24), [5, 19]);
+    assert.deepEqual(planWidths(cells, widths, cutWords)(24), [6, 18]);
+});
+
+test('shares the room among the columns as a web page does', () => {
+    const chooseWidths = shareWidths([4, 6, 5], [4, 26, 15]);
+    assert.deepEqual(chooseWidths(60), [4, 26, 15]);
+    assert.deepEqual(chooseWidths(45), [4, 26, 15]);
+    // The columns that want more get it two to one.
+    assert.deepEqual(chooseWidths(30), [4, 16, 10]);
+    assert.deepEqual(chooseWidths(15), [4, 6, 5]);
+    assert.deepEqual(chooseWidths(14), undefined);
+});
+
+test('widens a column for a cell that got longer, when that keeps its row as tall as it was', () => {
+    const count = (text: string, width: number) => countCellLines(split(text), width);
+    const before = [[count('name', 4), count('note', 9)], [count('code', 4), count('some text', 9)]];
+    // The cell shows its two symbols, and would take a second line.
+    const after = [before[0], [count('`code`', 6), before[1][1]]];
+    assert.deepEqual(widenColumns([4, 9], 15, before, after), [6, 9]);
+    assert.deepEqual(widenColumns([4, 9], 14, before, after), [4, 9]);
+    // Without free room, another column gives what it does not need.
+    assert.deepEqual(widenColumns([4, 12], 16, before, after), [6, 10]);
+    // Another cell of the column takes two lines, and its text would move.
+    const wrapped = [...before, [count('ab cd', 5), count('', 9)]];
+    assert.deepEqual(widenColumns([4, 9], 15, wrapped, [...after, wrapped[2]]), [4, 9]);
+});
+
+test('keeps the text at its full size, and has no layout when it cannot fit', () => {
+    const chooseWidths = planWidths(lines, natural);
+    // The header takes two lines of source with its line of dashes, and needs one line of text.
+    const roomy = layoutTable(chooseWidths, lines, [2, 2], 100, 12, 18)!;
+    assert.deepEqual(roomy.widths, [4, 91]);
+    assert.equal(roomy.lineHeight, 18);
+    assert.deepEqual([roomy.tops, roomy.heights], [[0, 34], [34, 38]]);
+    // A large heading above the table reaches into its first line.
+    const lowered = layoutTable(chooseWidths, lines, [2, 2], 100, 12, 18, 4)!;
+    assert.deepEqual([lowered.tops, lowered.heights], [[4, 34], [30, 38]]);
+    // In a narrow editor the lines of text move closer together, down to what the font allows.
+    const narrow = layoutTable(chooseWidths, lines, [2, 2], 76, 12, 18)!;
+    assert.deepEqual(narrow.widths, [4, 67]);
+    assert.equal(narrow.lineHeight, 16);
+    assert.equal(layoutTable(chooseWidths, lines, [2, 1], 76, 12, 18), undefined);
+    // A row that needs more than its own lines takes the room that another row leaves free.
+    const shared = layoutTable(chooseWidths, lines, [2, 4], 40, 12, 18)!;
+    assert.deepEqual([shared.tops, shared.heights], [[0, 21], [21, 87]]);
 });
