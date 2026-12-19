@@ -33,10 +33,20 @@ export function countColumns(text: string, tabSize: number): number {
     return [...text].reduce((columns, char) => columns + (char === '\t' ? tabSize - (columns % tabSize) : 1), 0);
 }
 
-// How many lines VS Code breaks a line of source into, for each wrap column from the first to the last. An extension cannot ask, so this follows createLineBreaks in VS Code's monospaceLineBreaksComputer.ts.
-export function countSourceLines(line: string, first: number, last: number, tabSize: number): number[] {
-    const breakSource = createSourceBreaker(line, tabSize);
-    return Array.from({ length: last - first + 1 }, (_value, i) => breakSource(first + i).length);
+// What was counted for the last lines of source. Most of them are the same in the next drawing.
+const sourceCounts = new Map<string, number[]>();
+
+// How many lines VS Code breaks a line of source into, for each wrap column from 1 up. An extension cannot ask, so this follows createLineBreaks in VS Code's monospaceLineBreaksComputer.ts.
+export function countSourceLines(line: string, maxColumn: number, tabSize: number): number[] {
+    const key = `${maxColumn} ${tabSize} ${line}`;
+    let counts = sourceCounts.get(key);
+    if (!counts) {
+        const breakSource = createSourceBreaker(line, tabSize);
+        counts = Array.from({ length: maxColumn }, (_value, i) => breakSource(i + 1).length);
+        if (sourceCounts.size > 5000) sourceCounts.clear();
+        sourceCounts.set(key, counts);
+    }
+    return counts;
 }
 
 // Gives the places of a line of source that a line of the editor starts with, for a wrap column.
@@ -95,8 +105,8 @@ function readSourceCharacters(line: string, tabSize: number): { char: string; wi
             (previous === 'after' && kind !== 'after') || (previous !== 'before' && kind === 'before')
             || (previous === 'ideograph' && kind !== 'after') || (kind === 'ideograph' && previous !== 'before'));
         previous = kind;
-        // VS Code counts wide characters by their real width, which is one em in a font whose letters are 0.6 em wide, and emoji of the first Unicode plane as one column.
-        const width = char === '\t' ? tabSize - (total % tabSize) : char.length > 1 || /[\u2e80-\ud7af\uf900-\ufaff\uff01-\uff5e]/.test(char) ? 1 / 0.602 : 1;
+        // VS Code counts wide characters by their real width, which is one em in a font whose letters are 0.6 em wide. It counts an emoji as two columns, and one of the first Unicode plane as one.
+        const width = char === '\t' ? tabSize - (total % tabSize) : char.length > 1 ? 2 : /[\u2e80-\ud7af\uf900-\ufaff\uff01-\uff5e]/.test(char) ? 1 / 0.602 : 1;
         total += width;
         return { char, width, canBreak };
     });

@@ -4,8 +4,8 @@ import type { CodeHighlighter } from './highlighter.ts';
 import { createImageLocator } from './images.ts';
 import { registerLinkText } from './links.ts';
 import { collectMarkup, type Markup, type MarkupKind, type Span } from './markup.ts';
-import { createMarkupTypes, injectCss, styleFont, styleQuoteRows } from './styles.ts';
-import { registerTableKeys } from './table-keys.ts';
+import { createMarkupTypes, injectCss, LINE_COLOR, styleFont } from './styles.ts';
+import { findFolds, registerTableKeys } from './table-keys.ts';
 import { createTableRenderer, PART_SIZE, type Selection, styleLines, styleRowTarget, styleTarget } from './table.ts';
 
 interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 'hidden'> {
@@ -46,7 +46,10 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const rowStartType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
     const rowEndType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
     ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleLines(`.ced-${rowStartType.key}-4`, `.ced-${rowEndType.key}-4`))));
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleQuoteRows(`.ced-${markupTypes.get('quoteLine')!.key}-1`, `.ced-${markupTypes.get('quoteStart')!.key}-1`))));
+    // Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
+    const quoteLine = `.ced-${markupTypes.get('quoteLine')!.key}-1`;
+    const quoteRow = `.view-line:not(:has(> span > .ced-${markupTypes.get('quoteStart')!.key}-1)) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
+    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(`${quoteRow} { margin-left: 8px; } ${quoteRow}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`)));
     const parsed = new WeakMap<vscode.TextDocument, { version: number; markups: Markup[] }>();
     const drawn = new WeakMap<vscode.TextEditor, DrawnState>();
     // The selections that show their symbols, and the version of the file that their places are in. While the mouse moves the cursor, they stay as they were.
@@ -55,7 +58,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     // Text that the mouse selected does not move, because the button can still be down.
     let isMouseSelection = false;
     let typingTimer: NodeJS.Timeout | undefined;
-    // How many milliseconds the last drawing with all the click targets took.
+    // How many milliseconds the last drawing took that was not in the middle of typing.
     let fullTime = 0;
     let highlighter: CodeHighlighter | undefined;
     let isDisposed = false;
@@ -96,7 +99,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         const backgroundNames = new Map<string, string>();
         for (const [css, { range, preferred }] of backgrounds) {
             const hiding = preferred.length > 0 ? `.view-overlays:has(${preferred.map((other) => backgroundNames.get(other)).join()}) & { display: none; }` : '';
-            const type = getType(backgroundTypes, `${css} .view-overlays:has(&) { container-type: inline-size; } ${hiding}`, (rule) => ({ backgroundColor: `transparent; ${rule}` }));
+            const type = getType(backgroundTypes, `${css} ${hiding}`, (rule) => ({ backgroundColor: `transparent; ${rule}` }));
             backgroundNames.set(css, `.ced-${type.key}-0`);
             apply(type, [{ range }]);
         }
@@ -148,7 +151,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         apply(rowEndType, rowTargets.ends);
         for (const [kind, type] of markupTypes) apply(type, markup.get(kind as MarkupKind) ?? []);
         for (const type of previous?.keys.keys() ?? []) if (!keys.has(type)) editor.setDecorations(type, []);
-        drawn.set(editor, { version, lines, targetLines, folds: readFolds(editor), keys, rules, partRules, edits: { version, lines: { from: Infinity, to: -1 }, movedFrom: Infinity }, parts, columns, hasFormulas: Boolean(renderers.findFormulaRenderer), rowsAtRest, hidden });
+        drawn.set(editor, { version, lines, targetLines, folds: JSON.stringify(findFolds(editor)), keys, rules, partRules, edits: { version, lines: { from: Infinity, to: -1 }, movedFrom: Infinity }, parts, columns, hasFormulas: Boolean(renderers.findFormulaRenderer), rowsAtRest, hidden });
     };
 
     const getTargetType = (key: string): vscode.TextEditorDecorationType => {
@@ -191,7 +194,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         const previous = drawn.get(editor);
         // An edit moves the text, so the places from before it say nothing.
         if ((!mouseTimer && !isMouseSelection) || settled.get(editor)?.version !== document.version) settled.set(editor, { version: document.version, selections });
-        applyDrawing(editor, lines, targetLines, drawMarkup(document, parseDocument(document), selections, settled.get(editor)!.selections, lines, targetLines, renderers, tableKeys.findSourceTables(editor), previous?.hasFormulas === Boolean(renderers.findFormulaRenderer) ? previous.columns : [], typingTimer && previous ? { view: reach(3), ...previous } : undefined));
+        applyDrawing(editor, lines, targetLines, drawMarkup(document, parseDocument(document), selections, settled.get(editor)!.selections, lines, targetLines, renderers, tableKeys.findSourceTables(editor), findFolds(editor), previous?.hasFormulas === Boolean(renderers.findFormulaRenderer) ? previous.columns : [], typingTimer && previous ? { view: reach(3), ...previous } : undefined));
     };
 
     // One keystroke sends a change and a cursor move, and this draws once for both.
@@ -241,10 +244,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         if (!state || visibleRanges.length === 0) return;
         const isNearEdge = (lines: Span, margin: number) => (lines.from > 0 && visibleRanges[0].start.line - lines.from < margin / 2)
             || (lines.to < textEditor.document.lineCount - 1 && lines.to - visibleRanges.at(-1)!.end.line < margin / 2);
-        if (isNearEdge(state.lines, MARGIN) || isNearEdge(state.targetLines, TARGET_MARGIN) || readFolds(textEditor) !== state.folds) scheduleDraw();
+        if (isNearEdge(state.lines, MARGIN) || isNearEdge(state.targetLines, TARGET_MARGIN) || JSON.stringify(findFolds(textEditor)) !== state.folds) scheduleDraw();
     };
-
-    const readFolds = ({ visibleRanges }: vscode.TextEditor) => visibleRanges.slice(1).map(({ start }, i) => `${visibleRanges[i].end.line} ${start.line}`).join();
 
     const loadFormulas = async () => {
         const { findFormulaRenderer } = await import('./formula.ts');

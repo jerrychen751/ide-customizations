@@ -76,7 +76,6 @@ export interface Markup extends Span {
     tex?: string;
     code?: CodeBlock;
     isDisplayMath?: boolean;
-    headingLevel?: number;
     // Where an image is, as the file says it.
     address?: string;
     isRaised?: boolean;
@@ -173,7 +172,6 @@ export function collectMarkup(source: string): Markup[] {
                         // In a quote, a formula over two lines has a > in front of the second one.
                         tex: parts.map((part) => text.slice(part.from, part.to)).join('\n').replace(/\n[ \t>]+/g, '\n'),
                         isDisplayMath,
-                        headingLevel: heading && heading.to >= to ? heading.level : undefined,
                     });
                     return;
                 }

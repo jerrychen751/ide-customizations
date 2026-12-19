@@ -5,7 +5,7 @@ import { breakCellLines, countCellLines, countCutWords, countSourceLines, findLi
 const split = (text: string) => [...text].map((char) => ({ width: measureCharacter(char), isSpace: char === ' ', canBreakAfter: char === '/' }));
 
 test('wraps a line of source where VS Code does', () => {
-    const count = (line: string, column: number) => countSourceLines(line, column, column, 4)[0];
+    const count = (line: string, column: number) => countSourceLines(line, column, 4)[column - 1];
     assert.equal(count('aaaa bbbb', 9), 1);
     assert.equal(count('aaaa bbbb', 8), 2);
     // A space that does not fit takes the word in front of it along.
@@ -13,6 +13,9 @@ test('wraps a line of source where VS Code does', () => {
     assert.equal(count('a'.repeat(25), 10), 3);
     assert.equal(count('漢字漢字', 4), 2);
     assert.equal(count('漢字漢字', 7), 1);
+    // VS Code counts an emoji as two columns, however wide it is drawn.
+    assert.equal(count('😀😀😀', 6), 1);
+    assert.equal(count('😀😀😀', 5), 2);
     assert.equal(count('', 10), 1);
     // A tab reaches to the next multiple of the tab size, and the lines after the first one are indented as far.
     assert.equal(count('\taaaa', 8), 1);

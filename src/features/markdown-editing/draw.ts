@@ -13,7 +13,7 @@ export interface TokenStyle {
     isBold: boolean;
 }
 
-// What one editor should show. The keys are markup kinds, token styles as JSON, and the CSS of a formula on its own line, which is as wide as the editor. What belongs to a table has the table, or the table and a row, as its key, which stays while the CSS changes with every keystroke.
+// What one editor should show. The keys are markup kinds, token styles as JSON, and the CSS of a formula or a picture on lines of its own, which is as wide as the editor. What belongs to a table has the table, or the table and a row, as its key, which stays while the CSS changes with every keystroke.
 export interface Drawing {
     markup: Map<MarkupKind, vscode.DecorationOptions[]>;
     // The stretches of hidden symbols outside of tables.
@@ -52,9 +52,11 @@ export interface Renderers {
 const FORMULA_SCALE = 1.2;
 // The widest editor that the drawing follows.
 const MAX_COLUMNS = 500;
+// The CSS that was written for text in some lines, by those lines, what is drawn in them, and where the text is. Most lines are the same in the next drawing.
+const writtenCss = new Map<string, string[]>();
 
 // The lines are the ones to draw. Click targets are many, so only the tables on the lines near the ones in view get them. The symbols show around the settled selections, which lag behind the selections while the mouse moves the cursor. The tables to show as source are the ones that the user asked to see as they are written. While the user types, some of the last drawing stays, and the lines in view are drawn anew.
-export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage }: Renderers, sourceTables: Table[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
+export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage }: Renderers, sourceTables: Table[], folds: Span[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
     const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, lineRules: [] };
     const toSpan = ({ from, to }: Span) => ({ from: document.offsetAt(new vscode.Position(from, 0)), to: document.offsetAt(document.lineAt(to).range.end) });
     const window = toSpan(lines);
@@ -74,6 +76,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     const lineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting) / fontSize;
     const wordWrapColumn = settings.get<number>('wordWrapColumn', 80);
     const wordWrap = settings.get<string>('wordWrap', 'on');
+    const isWrapped = wordWrap !== 'off';
     const metrics: EditorMetrics = {
         fontFamily: settings.get<string>('fontFamily', 'monospace'),
         fontSize,
@@ -82,6 +85,8 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         // VS Code leaves two pixels free beside the scroll bar.
         rightMargin: settings.get<number>('scrollbar.verticalScrollbarSize', 14) + 2,
         findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
+        // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
+        styleContainer: (layer, name = '&') => `${isWrapped ? `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }` : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }`,
         // VS Code draws a cursor of no width as two pixels.
         cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
         cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
@@ -95,9 +100,11 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     // How often each picture was drawn over whole lines so far.
     const copies = new Map<string, number>();
     // Draws something over whole lines, centered on them, and over the blank lines around them where there are any. VS Code draws only the lines in view, so several lines can each draw it, and of those in view the first one in this list does. The anchor is a place and not a character, because VS Code draws no background whose end it cannot measure, and the second character of a hidden line is such an end.
-    const drawOverLines = ({ start, end }: vscode.Range, style: string, isInText: boolean, place: (middle: number, room: number) => string) => {
+    const drawOverLines = ({ start, end }: vscode.Range, left: number, style: string, isInText: boolean, place: (middle: number, room: number) => string) => {
+        // The blank line below something that is folded can still be in view.
+        if (folds.some(({ from, to }) => from <= start.line && end.line <= to)) return;
         const free = measureFree(start.line, end.line, document);
-        const counts = Array.from({ length: end.line - start.line + 1 }, (_line, i) => countSourceLines(document.lineAt(start.line + i).text, 1, MAX_COLUMNS, metrics.tabSize));
+        const counts = Array.from({ length: end.line - start.line + 1 }, (_line, i) => countSourceLines(document.lineAt(start.line + i).text, MAX_COLUMNS, metrics.tabSize));
         const widest = Math.max(...counts.map((line) => line.indexOf(1) + 1 || MAX_COLUMNS));
         const [middle, first, last] = [Math.floor((start.line + end.line) / 2), start.line - (free > 0 ? 1 : 0), end.line + (free > 0 ? 1 : 0)];
         const anchors = [middle, first, last];
@@ -107,7 +114,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         const preferred: string[] = [];
         for (const line of new Set(anchors)) {
             // The line of a picture in the text only says that the picture is in view.
-            const css = `--copy: ${copy}; ${style} ${isInText && line === middle ? 'display: none;' : writeByWidth(widest, metrics.rightMargin, (columns) => {
+            const css = `--copy: ${copy}; left: ${left}ch !important; width: 100cqw !important; ${metrics.styleContainer('.view-overlays')} ${style} ${isInText && line === middle ? 'display: none;' : writeByWidth(widest, metrics.rightMargin, (columns) => {
                 const rows = counts.map((line) => line[metrics.findWrapColumn(columns) - 1] ?? 1);
                 const above = line < start.line ? -1 : rows.slice(0, line - start.line).reduce((sum, count) => sum + count, 0);
                 const total = isInText ? 1 : rows.reduce((sum, count) => sum + count, 0);
@@ -133,20 +140,20 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             if (markup.isDisplayMath) {
                 addTo(drawing.markup, 'formulaLine', { range });
                 // Only a background can be centered, because the text of a line is as wide as its content. Where lines do not wrap, the background is as wide as the longest line, and the formula is at its left.
-                const isCentered = wordWrap !== 'off';
-                const left = isCentered ? 0 : countColumns(document.lineAt(range.start.line).text.slice(0, range.start.character), metrics.tabSize);
-                const style = `left: ${left}ch !important; width: 100% !important; background-color: var(--vscode-editor-foreground); -webkit-mask: url("${formula.image}") ${isCentered ? 'center' : 'left center'} / 100% auto no-repeat;`;
-                drawOverLines(range, style, false, (middle, room) => {
+                const left = isWrapped ? 0 : countColumns(document.lineAt(range.start.line).text.slice(0, range.start.character), metrics.tabSize);
+                const style = `background-color: var(--vscode-editor-foreground); -webkit-mask: url("${formula.image}") ${isWrapped ? 'center' : 'left center'} / 100% auto no-repeat;`;
+                drawOverLines(range, left, style, false, (middle, room) => {
                     const scale = Math.min(FORMULA_SCALE, room / formula.height);
                     return `top: ${middle - (formula.height * scale) / 2}em; height: ${formula.height * scale}em !important; -webkit-mask-size: min(100%, ${formula.width * scale}em) auto;`;
                 });
             } else {
                 // A formula may reach a little into the space between two lines, but not into their text. In a heading it can be as tall as the letters there. All of this is in em of the text around the formula, whose baseline is about 0.35 em below the middle of the line.
-                const line = lineHeight / (markup.headingLevel ? HEADING_SIZES[`heading${markup.headingLevel}` as HeadingKind] : 1);
+                const heading = headings.at(-1);
+                const line = lineHeight / (heading && heading.to >= markup.to ? HEADING_SIZES[heading.kind as HeadingKind] : 1);
                 const { css, width, height, depth } = formatInlineFormula(formula, Math.max(line * 1.15, 1));
-                const below = Math.max(line * 0.6 - 0.35, 0.25);
+                const below = Math.max(line * 0.6 - 0.35, 0.17);
                 const shift = depth > below ? below - depth : Math.max(0, height - depth - Math.max(line * 0.55 + 0.35, 1.1));
-                inlineFormulas.push({ markup, css: `${css} position: relative; top: ${shift}em;` });
+                inlineFormulas.push({ markup, css: `${css} min-width: ${Math.min(width * 0.6, 3)}em; position: relative; top: ${shift}em;` });
                 // A letter of the fonts that people use for code is about 0.6 em wide.
                 formulaWidths.set(markup.from, width / 0.6);
                 // The first character of the source lies over the left half of the picture and is as wide as all of it, so a click there is in front of the formula. It starts a pixel further to the left, because a click on the first pixel of a box does not hit its text.
@@ -157,7 +164,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             const image = markup.address ? locateImage?.(document, markup.address) : undefined;
             const hoverMessage = image && new vscode.MarkdownString(`![](${image.uri}|width=600)`);
             if (kind === 'image' || image) addTo(drawing.markup, kind, { range, hoverMessage });
-            if (kind === 'image') addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣ ', color: MUTED } } });
+            if (kind === 'image') addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
             if (kind === 'image' || !image) continue;
             const { width = Infinity, height: ownHeight = Infinity } = image.size ?? {};
             const measureHeight = (room: number) => Math.min(room - 0.5, ownHeight / fontSize);
@@ -169,7 +176,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             hidden.push(markup);
             addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(css) } } });
             const left = countColumns(document.lineAt(range.start.line).text.slice(0, range.start.character), metrics.tabSize);
-            drawOverLines(range, `left: ${left}ch !important; width: 100% !important; ${background}`, true, (middle, room) => `top: ${middle - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;`);
+            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;`);
         } else if (kind === 'tableRow') {
             const table = markup.table!;
             if (sourceTables.includes(table)) continue;
@@ -251,53 +258,80 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
 
     // Hidden symbols that touch are hidden as one, so that a click lands in front of them or behind them, and not between two of them. Each line of a long stretch is one of its own, because VS Code can only draw a background from a place that it can measure, and a formula is drawn at the start of a line.
     hidden.sort((a, b) => a.from - b.from);
-    const measureDrawn = (from: number, to: number, isGap: (span: Span) => boolean = () => true) => measureDrawnLines(text, document, { from, to }, hidden.filter(isGap).map((span) => ({ ...span, width: formulaWidths.get(span.from) ?? 0 })), metrics);
+    const gaps = hidden.map(({ from, to }) => ({ from, to, width: formulaWidths.get(from) ?? 0 }));
+    const linesNow = new Map<string, DrawnLines>();
+    // Writes CSS for a text whose look depends on the lines around it. The places that the function gets are counted from the start of those lines.
+    const writeInLines = (span: Span, gaps: (Span & { width: number })[], kind: string, write: (lines: DrawnLines, from: number, to: number) => string[]): string[] => {
+        const start = text.lastIndexOf('\n', span.from - 1) + 1;
+        const end = text.indexOf('\n', span.to);
+        const source = text.slice(start, end === -1 ? text.length : end);
+        const inside = gaps.filter(({ from, to }) => from >= start && to <= start + source.length).map(({ from, to, width }) => ({ from: from - start, to: to - start, width }));
+        const linesKey = JSON.stringify([source, inside, wordWrap, wordWrapColumn, metrics.tabSize, metrics.rightMargin, lineHeight]);
+        const key = `${kind} ${span.from - start} ${span.to - start} ${linesKey}`;
+        let css = writtenCss.get(key);
+        if (!css) {
+            const lines = linesNow.get(linesKey) ?? measureDrawnLines(source, inside, metrics);
+            linesNow.set(linesKey, lines);
+            css = write(lines, span.from - start, span.to - start);
+            if (writtenCss.size > 5000) writtenCss.clear();
+            writtenCss.set(key, css);
+        }
+        return css;
+    };
+    // The symbols of a heading that take little room count whether they show or not, so the size stays the same when the cursor comes.
+    const headingGaps = gaps.filter(({ from }) => formulaWidths.has(from) || text[from] === ']');
     for (const markup of headings) {
         const { kind, from } = markup;
         // The line under a heading, as in another way to write one, is not a part of its text.
         const to = /^#{1,6}\s/.test(text.slice(from, from + 7)) ? markup.to : text.lastIndexOf('\n', markup.to - 1);
-        // The symbols that take little room count whether they show or not, so the size stays the same when the cursor comes.
-        const drawn = measureDrawn(from, to, (span) => formulaWidths.has(span.from) || text[span.from] === ']');
-        const indent = drawn.measure(drawn.from, from);
-        const sizes = Object.values(HEADING_SIZES).filter((size) => size <= HEADING_SIZES[kind as HeadingKind]);
-        const pickSize = (columns: number) => {
-            const starts = drawn.findStarts(columns);
-            const rows = starts.map((start, i) => drawn.measure(Math.max(start, from), Math.min(starts[i + 1] ?? to, to))).filter((row) => row > 0);
-            // The letters of one row must not run into those of the next one. Steps of four columns keep the size the same for most letters that the user types.
-            return sizes.find((size) => (rows.length === 1 || size <= lineHeight / 1.2) && indent + size * Math.ceil(Math.max(...rows) / 4) * 4 <= columns) ?? 1;
-        };
-        // VS Code wraps a line as if all of it had the normal size, so a heading gets the largest size that fits into the width of the editor, where a line wraps at all.
-        const widest = Math.max(drawn.widest, Math.ceil(indent + sizes[0] * (drawn.measure(from, to) + 4)));
+        const [size] = writeInLines({ from, to }, headingGaps, kind, (lines, start, end) => {
+            const indent = lines.measure(0, start);
+            const sizes = Object.values(HEADING_SIZES).filter((size) => size <= HEADING_SIZES[kind as HeadingKind]);
+            const pickSize = (columns: number) => {
+                const starts = lines.findStarts(columns);
+                const rows = starts.map((rowStart, i) => lines.measure(Math.max(rowStart, start), Math.min(starts[i + 1] ?? end, end))).filter((row) => row > 0);
+                // The letters of one row must not run into those of the next one. Steps of four columns keep the size the same for most letters that the user types.
+                return sizes.find((size) => (rows.length === 1 || size <= lineHeight / 1.2) && indent + size * Math.ceil(Math.max(...rows) / 4) * 4 <= columns) ?? 1;
+            };
+            // VS Code wraps a line as if all of it had the normal size, so a heading gets the largest size that fits into the width of the editor, where a line wraps at all.
+            const widest = Math.max(lines.widest, Math.ceil(indent + sizes[0] * (lines.measure(start, end) + 4)));
+            return [isWrapped ? writeByWidth(widest, metrics.rightMargin, (columns) => `font-size: ${pickSize(columns)}em;`) : `font-size: ${pickSize(Infinity)}em;`];
+        });
         // The large letters reach into the line below, and stay in front of a table that is drawn there.
-        addTo(drawing.sized, `font-weight: bold; position: relative; z-index: 1; ${wordWrap === 'off' ? `font-size: ${pickSize(Infinity)}em;` : `.view-lines:has(&) { container-type: inline-size; } ${writeByWidth(widest, metrics.rightMargin, (columns) => `font-size: ${pickSize(columns)}em;`)}`}`, { range: toRange(markup) });
+        addTo(drawing.sized, `font-weight: bold; position: relative; z-index: 1; ${metrics.styleContainer('.view-lines')} ${size}`, { range: toRange(markup) });
     }
     for (const { markup, css } of inlineFormulas) {
-        const { from, to } = markup;
-        const drawn = measureDrawn(from, to);
-        const width = formulaWidths.get(from)!;
-        // VS Code can wrap a line in the middle of the source. The formula is then at the end of the source, on the next line, or at the start where only the text there leaves room for it.
-        const isAtEnd = (columns: number) => {
-            const starts = drawn.findStarts(columns);
-            const endRow = starts.filter((start) => start < to).at(-1)!;
-            if (endRow <= from + 1) return false;
-            const roomAtStart = columns - drawn.measure(starts.filter((start) => start <= from + 1).at(-1)!, from);
-            const roomAtEnd = columns - drawn.measure(endRow, starts.find((start) => start >= to) ?? drawn.to);
-            return roomAtEnd >= width || roomAtEnd > roomAtStart;
-        };
-        const writeLimits = (writeFor: (isAtEnd: boolean) => string) => (wordWrap === 'off' ? writeFor(false) : writeByWidth(drawn.widest, metrics.rightMargin, (columns) => writeFor(isAtEnd(columns))));
-        const atStart = writeLimits((isAtEnd) => (isAtEnd ? 'display: none !important;' : ''));
-        // Behind a picture at the start, a box over its right half takes the clicks that mean the place behind the formula.
-        const target = `position: absolute; z-index: 2; top: 0; width: ${width * 0.3}em; height: 1lh; margin: 0 0 0 ${width * -0.3}em; background: none; -webkit-mask: none;`;
-        const atEnd = writeLimits((isAtEnd) => (isAtEnd ? '' : target));
-        addTo(drawing.markup, 'formula', { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(`${css} ${atStart}`) }, after: { contentText: '', ...injectCss(`${atEnd === target ? '' : css} ${atEnd}`) } } });
+        const width = formulaWidths.get(markup.from)!;
+        const [atStart, atEnd] = writeInLines(markup, gaps, 'formula', (lines, start, end) => {
+            // VS Code can wrap a line in the middle of the source. The formula is then at the end of the source, on the next line, or at the start where only the text there leaves room for it.
+            const known: boolean[] = [];
+            const isAtEnd = (columns: number) => {
+                const starts = lines.findStarts(columns);
+                let row = 0;
+                while (starts[row + 1] <= start + 1) row++;
+                let endRow = row;
+                while (starts[endRow + 1] < end) endRow++;
+                if (row === endRow) return false;
+                const roomAtStart = columns - lines.measure(starts[row], start);
+                const roomAtEnd = columns - lines.measure(starts[endRow], starts[endRow + 1] ?? lines.length);
+                return roomAtEnd >= width || roomAtEnd > roomAtStart;
+            };
+            const writeLimits = (writeFor: (isAtEnd: boolean) => string) => (isWrapped ? writeByWidth(lines.widest, metrics.rightMargin, (columns) => writeFor(known[columns] ??= isAtEnd(columns))) : writeFor(false));
+            // Behind a picture at the start, a box over its right half takes the clicks that mean the place behind the formula.
+            const target = `position: absolute; z-index: 2; top: 0; width: ${width * 0.3}em; height: 1lh; margin: 0 0 0 ${width * -0.3}em; background: none; -webkit-mask: none;`;
+            return [writeLimits((isAtEnd) => (isAtEnd ? 'display: none !important;' : '')), writeLimits((isAtEnd) => (isAtEnd ? '' : target))];
+        });
+        // Where the formula is never at the end, only the box is there.
+        const isOnlyTarget = atStart === '';
+        addTo(drawing.markup, 'formula', { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(`${css} ${atStart}`) }, after: { contentText: '', ...injectCss(`${isOnlyTarget ? '' : css} ${atEnd}`) } } });
     }
     // VS Code wraps a line by the width of its source, and many formulas are drawn wider than that. The formulas in such a line get smaller together until it fits.
-    if (inlineFormulas.length > 0 && wordWrap !== 'off') {
+    if (inlineFormulas.length > 0 && isWrapped) {
         drawing.lineRules.push(`
-            .view-lines:has(<formula>):not(&) { container-type: inline-size; }
-            .view-line > span:has(> <formula>):not(&) { display: inline-flex; align-items: baseline; height: 1lh; max-width: calc(100% - ${metrics.rightMargin}px); }
+            ${metrics.styleContainer('.view-lines', '<formula>')}
+            .view-line > span:has(> <formula>):not(&) { display: inline-flex; align-items: baseline; height: 1lh; max-width: calc(100cqw - ${metrics.rightMargin}px); }
             .view-line > span:has(> <formula>) > :not(&) { flex: none; }
-            .view-line > span > <formula>:not(&) { flex: 0 1 auto; min-width: 0; }`);
+            .view-line > span > <formula>:not(&) { flex: 0 1 auto; }`);
     }
     for (let i = 0; i < hidden.length; i++) {
         let { from, to } = hidden[i];
@@ -358,29 +392,40 @@ function measureFree(first: number, last: number, document: vscode.TextDocument)
     return Math.min(above, below);
 }
 
-// Measures the lines around some text as they are drawn: the places that VS Code starts a row with, in an editor of so many columns, and the columns that the text between two places takes where each gap is drawn with a width of its own.
-function measureDrawnLines(text: string, document: vscode.TextDocument, span: Span, gaps: (Span & { width: number })[], { tabSize, findWrapColumn }: EditorMetrics) {
-    const from = text.lastIndexOf('\n', span.from - 1) + 1;
-    const to = document.offsetAt(document.lineAt(document.positionAt(span.to).line).range.end);
-    const inside = gaps.filter((gap) => gap.from >= from && gap.to <= to);
-    let offset = from;
-    const lines = text.slice(from, to).split('\n').map((line) => {
-        const breaker = { offset, columns: countColumns(line, tabSize), breakSource: createSourceBreaker(line, tabSize) };
+// Some lines as they are drawn. All places are counted from the start of the lines.
+interface DrawnLines {
+    length: number;
+    // From this many columns on, every line fits into one row.
+    widest: number;
+    // The places that VS Code starts a row with, in an editor of so many columns.
+    findStarts: (columns: number) => number[];
+    // The columns that the text between two places takes.
+    measure: (start: number, end: number) => number;
+}
+
+// Each gap is hidden source that is drawn with a width of its own.
+function measureDrawnLines(source: string, gaps: (Span & { width: number })[], { tabSize, findWrapColumn }: EditorMetrics): DrawnLines {
+    let offset = 0;
+    const drawn = [0];
+    const lines = source.split('\n').map((line) => {
+        const breaker = { offset, columns: countColumns(line, tabSize), breakSource: createSourceBreaker(line.replace(/\r$/, ''), tabSize) };
+        let column = 0;
+        for (const [i, char] of `${line}\n`.split('').entries()) {
+            const gap = gaps.find(({ from, to }) => from <= offset + i && offset + i < to);
+            const width = char === '\t' ? tabSize - (column % tabSize) : /[\r\n]/.test(char) ? 0 : measureCharacter(char);
+            column += width;
+            drawn.push(drawn.at(-1)! + (gap ? (gap.from === offset + i ? gap.width : 0) : width));
+        }
         offset += line.length + 1;
         return breaker;
     });
-    const drawn = [0];
-    for (let at = from; at < to; at++) {
-        const gap = inside.find((gap) => gap.from <= at && at < gap.to);
-        drawn.push(drawn.at(-1)! + (gap ? (gap.from === at ? gap.width : 0) : /\s/.test(text[at]) && text[at] !== ' ' ? 0 : measureCharacter(text[at])));
-    }
+    const starts: number[][] = [];
     return {
-        from,
-        to,
+        length: source.length,
         // Wide characters take more room than one column.
         widest: Math.min(MAX_COLUMNS, Math.ceil(Math.max(...lines.map(({ columns }) => columns)) * 1.7)),
-        findStarts: (columns: number) => lines.flatMap(({ offset, breakSource }) => breakSource(findWrapColumn(columns)).map((start) => start + offset)),
-        measure: (start: number, end: number) => Math.max(0, drawn[end - from] - drawn[start - from]),
+        findStarts: (columns) => (starts[columns] ??= lines.flatMap(({ offset, breakSource }) => breakSource(findWrapColumn(columns)).map((start) => start + offset))),
+        measure: (start, end) => Math.max(0, drawn[end] - drawn[start]),
     };
 }
 

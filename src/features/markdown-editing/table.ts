@@ -15,6 +15,8 @@ export interface EditorMetrics {
     rightMargin: number;
     // The wrap column that the settings ask for, when the window has room for this many columns.
     findWrapColumn: (columns: number) => number;
+    // The CSS that makes the widths in the CSS of an element in a layer of the editor depend on the width of the window, or of the longest line where lines do not wrap. The name stands for the element.
+    styleContainer: (layer: '.view-lines' | '.view-overlays', name?: string) => string;
     // The width of the cursor in pixels, and VS Code's name for the way it blinks.
     cursorWidth: number;
     cursorBlinking: string;
@@ -97,8 +99,6 @@ export function createTableRenderer({ foreground, background, link, muted, curso
     const segmenter = new Intl.Segmenter();
     const cache = new Map<string, { size: number; table: DrawnTable }>();
     let cacheSize = 0;
-    // Into how many lines VS Code breaks a line of source at each width. Most rows are as they were at the last drawing.
-    const sourceCounts = new Map<string, number[]>();
     return (text, table, id, metrics, selections, cursors, overhang, formulas, columnsBefore = []) => {
         const tokens = highlight(text.slice(table.from, table.to), 'markdown');
         const firstLine = text.lastIndexOf('\n', table.rows[0].from - 1) + 1;
@@ -201,13 +201,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const countLines = ({ lines }: TableLayout) => lines.reduce((sum, count) => sum + count, 0);
             const prefix = text.slice(firstLine, table.rows[0].from);
             const indent = countColumns(prefix, tabSize);
-            const sourceLines = table.rows.map(({ lines }) => lines.map((line) => {
-                const lineKey = `${tabSize} ${line}`;
-                const counts = sourceCounts.get(lineKey) ?? countSourceLines(line, 1, maxColumns, tabSize);
-                if (sourceCounts.size > 5000) sourceCounts.clear();
-                sourceCounts.set(lineKey, counts);
-                return counts;
-            }));
+            const sourceLines = table.rows.map(({ lines }) => lines.map((line) => countSourceLines(line, maxColumns, tabSize)));
             const buckets: Bucket[] = [];
             const columnsNow: ColumnWidths[] = [];
             const shapes = new Map<string, number>();
@@ -250,12 +244,14 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             // The browser checks every line of the editor against each rule for the lines of a table, so those rules are few and hold only what a line itself reads: whether the table is drawn at a width (--d, --i), and what stays the same at every width.
             const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout }) => (layout ? '--d: block; --i: inline;' : undefined))));
             const half = Math.floor(lineHeight / 2);
-            const source = `font-size: 0 !important; .view-lines:has(&) { container-type: inline-size; }${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px;${linePlaces} }`;
+            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px;${linePlaces} }`;
 
             // Where the text of a row starts below the top of the row. The text is in the middle of its row. The first row has a line above it, and every row has one below.
             const findTextTop = ({ heights, lines, lineHeight: textHeight }: TableLayout, row: number) => {
                 const top = row === 0 ? 1 : 0;
-                return top + Math.floor((heights[row] - top - 1 - lines[row] * textHeight) / 2);
+                const free = heights[row] - top - 1 - lines[row] * textHeight;
+                // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
+                return top + (free < 1 && textHeight < 1.2 * fontSize ? -1 : Math.floor(free / 2));
             };
             const findPlainTop = (layout: TableLayout) => Math.floor((lineHeight - 1 - layout.lineHeight) / 2);
             const readRow = remember((row) => {
@@ -276,7 +272,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const layout = buckets[bucket].layout!;
                     const top = findTextTop(layout, row) - (row === 0 ? 1 : 0);
                     const broken = starts[bucket]!.flatMap((lines, column) => lines.slice(1).map((unit) => `.${breaks[column].get(unit)}`));
-                    return `${layout.heights[row] === lineHeight && top === findPlainTop(layout) ? '' : ` .r${row} { height: ${layout.heights[row]}px; --top: ${top}px; }`}${broken.length > 0 ? ` ${broken.join()} { display: block; &.gap { display: inline-block; width: 0; } }` : ''}`;
+                    return `${layout.heights[row] === lineHeight && top === findPlainTop(layout) ? '' : ` .r${row} { height: ${layout.heights[row]}px; --top: ${Math.max(0, top)}px;${top < 0 ? ` .text { margin-top: ${top}px; }` : ''} }`}${broken.length > 0 ? ` ${broken.join()} { display: block; &.gap { display: inline-block; width: 0; } }` : ''}`;
                 };
                 // The text of a cell is cut into pieces at every unit that starts a line at some width, so a piece stays on one line at every width.
                 const pieces = breaks.map((units) => [0, ...[...units.keys()].sort((a, b) => a - b)]);
@@ -338,7 +334,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 // The lines of each row and the lines above it in the picture, which styleRowPicture reads. The picture is as tall as the rows can get, and the page in it fills only the lines that they take at its width.
                 const slices = writeLimits(mergeBuckets(buckets.map(({ counts, ends, layout }) => layout && counts.slice(first, last + 1).map((count, i) => `--o${i}: ${ends[first + i] - count - ends[first] + counts[first]}; --n${i}: ${count};`).join(' '))));
                 const height = sourceLines.slice(first, last + 1).flat().reduce((sum, lines) => sum + lines[minColumns - 1], 0) * lineHeight;
-                return `.cdr:is(<part ${id} ${part}>):not(&) { background-image: ${encode(body, '')}; background-size: 100% ${height}px;${slices}${away} } .view-overlays:has(<part ${id} ${part}>):not(&) { container-type: inline-size; }`;
+                return `.cdr:is(<part ${id} ${part}>):not(&) { background-image: ${encode(body, '')}; background-size: 100% ${height}px;${slices}${away} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`;
             };
 
             // A piece whose source is in this line of the editor as a whole, at every width of the bucket, and so in no other line of the row.
@@ -445,7 +441,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const last = Math.max(...spots.flatMap((bucket) => bucket ?? []).map((spot) => spot.top + spot.height));
                     const places = writeLimits(mergeBuckets(spots.map((bucket) => bucket?.map(({ top, left, height: caretHeight }, caret) => `.c${caret} { display: block; left: ${left}; top: ${top - first}px; height: ${caretHeight}px; }`).join(' ')), limitPage));
                     const picture = encode(`<style>${escapeXml(caretStyle + places)}</style><div class="page">${carets.map((_caret, caret) => `<u class="c${caret}"></u>`).join('')}</div>`, 'style="height: 100%"');
-                    return `z-index: 2; pointer-events: none; left: 0 !important; width: 100% !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% 100% no-repeat; .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+                    return `z-index: 2; pointer-events: none; left: 0 !important; width: 100cqw !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% 100% no-repeat; .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
                 };
 
                 const { from, lines } = table.rows[row];
@@ -634,7 +630,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
 // The CSS for what is over the first or the last line of a row: the stretch of the picture of its part that lies over the lines of the row (--n), below the ones above it (--o). VS Code draws only what belongs to a line in view, so together the two keep the lines covered while one end of the row is scrolled out. Being in front covers the real cursor and the marks that a search leaves on the hidden source, and clicks pass through. The name is for the lines of the row that styleLines ties to the picture.
 export function styleRowPicture(id: number, row: number, edge: 'top' | 'bottom', lineHeight: number): string {
     const [lines, above] = [`var(--n${row % PART_SIZE}, 0)`, `var(--o${row % PART_SIZE}, 0)`];
-    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: 100% !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat;${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: 100cqw !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat;${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
 }
 
 // Of two pictures that draw the same, the one from the last line of a row is there only while the one from its first line, <top>, is out of view.
@@ -677,8 +673,8 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
                 pointer-events: auto;
                 &:hover { z-index: 3; }
             }`),
-            // The first stretch of a piece that starts its line reaches to the left edge of the cell.
-            rules: (target, nameTarget) => drawn(`${nameTarget('marker 0')} + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`),
+            // The first stretch of a piece that starts its line reaches to the left edge of the cell. The target for the whole row can be between the two.
+            rules: (target, nameTarget) => drawn(`:is(${nameTarget('marker 0')}, ${nameTarget('marker 0')} + :empty) + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`),
         };
         // The whole source of a piece, drawn or not. The numbers are its column and its place among the pieces of its cell. Its text is drawn from --x on.
         case 'piece': return { source: `--v: var(--v${first}-${second}); --w: var(--w${first}-${second}, 0); --l: var(--l${first}); --e: ${first === 0 ? '0px' : `var(--l${first})`}; --x: calc(var(--l) + 1px + (var(--pad) + mod(var(--v), 4096) / 2) * 1ch);` };
@@ -721,11 +717,13 @@ export function styleRowTarget(): string {
 // The first and the last line of a row stay where they are. No rule can say how far below the first line a line in between is, so such a line is tied to the pictures of the row (--at, --ab), which come before every line in the page: the browser ties a line only to what comes before it, and VS Code adds the lines that scroll into view behind all others. The picture of the first line puts such a line at the top of the lines of the row. Where the first line is out of view, the picture of the last line puts it on the last line. The last line and the lines on it are one pixel tall, by which their targets know to start further up. The browser lays a line that is tied this way out again whenever anything in the editor changes, so it is tied only while the row asks for it (--place), and far above the editor otherwise. It keeps its place from left to right there, because VS Code measures where each line starts when it draws the line, and remembers that.
 // The targets in the cells are in front of the targets for whole rows. A line in between is in front as a whole, and in front of its neighbors while the mouse is on a target in it. During a drag a target for a whole row would pull the selection to its end of the row, so only the one that the mouse went down on stays.
 // VS Code looks for the cursor in the middle of the line of the editor that the mouse is on, which can be half a line above or below the mouse and so on another target. So every line of the editor in a drawn table has a strip across that middle, in front of all targets, where VS Code finds nothing and looks under the mouse instead. The strip is one whole pixel tall, because VS Code looks at whole pixels and the browser at parts of one, and a thinner strip would be in the way for one and not for the other. With the mouse on the strip VS Code would find nothing there either, so a strip that the mouse goes down on is gone until the button is up, and a moment longer, while VS Code looks again. During a drag the browser does not say what the mouse is on, and a drag along a strip would select nothing. So a moment after the mouse went down, a strip close to the middle of the line of text with the cursor goes away, which the row of the cursor says in a rule of its own: the selection follows the mouse on every pixel of that line, and leaves it a few pixels late on one side. Near the edge of a line of text the strip stays, because the selection would leave the line half a line late.
+// In a row without outer pipes, the targets for the whole row stand between two letters, and VS Code measures the place between the letters on them. So they stand where the letters are drawn.
 export function styleLines(rowStart: string, rowEnd: string): string {
     const edge = `:is(${rowStart}, ${rowEnd})`;
     return `@container style(--d: block) {
             .view-line > span:not(&) { display: inline-block; width: 100cqw; height: 0; position: absolute !important; top: 0 !important; bottom: auto !important; left: 0; font-size: 0; line-height: 0; pointer-events: none; }
             .view-line > span:has(> ${rowEnd}):not(&) { height: 1px; }
+            .view-line > span > ${edge}:not(&) { margin: 0 calc(0px - var(--x, 0px)) 0 var(--x, 0px); font-size: var(--f) !important; vertical-align: top; }
             .view-line > span:not(:has(> ${edge})):not(&) { height: calc(1px - min(1px, anchor-size(var(--at) height, 0px))); position: var(--place, absolute) !important; top: anchor(var(--at) top, calc(anchor(var(--ab) bottom, -99999px) - var(--b))) !important; left: anchor(var(--at) left, anchor(var(--ab) left, 0px)); z-index: 2; }
             .view-line > span:not(:has(> ${edge})):has(> span:hover):not(&) { z-index: 3; }
             .view-line:not(&)::before { content: ''; position: absolute; left: 0; top: var(--m); width: 100%; height: 1px; z-index: 4; pointer-events: auto; transition: visibility 0s 1ms; }

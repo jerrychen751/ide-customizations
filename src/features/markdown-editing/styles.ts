@@ -14,7 +14,7 @@ export function styleFont({ isBold, isItalic }: { isBold?: boolean; isItalic?: b
 export const HEADING_SIZES: Record<HeadingKind, number> = { heading1: 2, heading2: 1.7, heading3: 1.45, heading4: 1.25, heading5: 1.1, heading6: 1 };
 
 export const MUTED = new vscode.ThemeColor('descriptionForeground');
-const LINE_COLOR = 'color-mix(in srgb, var(--vscode-editor-foreground) 55%, transparent)';
+export const LINE_COLOR = 'color-mix(in srgb, var(--vscode-editor-foreground) 55%, transparent)';
 const CODE_BACKGROUND = 'color-mix(in srgb, var(--vscode-editor-foreground) 8%, transparent)';
 // A dashed border would pick its own dash length, so the dashes are a repeated gradient.
 const CODE_LINE = 'background-image: repeating-linear-gradient(90deg, color-mix(in srgb, var(--vscode-editor-foreground) 45%, transparent) 0 6px, transparent 6px 12px); background-size: 100% 1px; background-repeat: no-repeat; background-position:';
@@ -65,14 +65,8 @@ const STYLES: Record<Exclude<MarkupKind, HeadingKind>, vscode.DecorationRenderOp
     // Of a longer symbol only the first character is in the line, which is the place in front of the symbol. VS Code cannot measure a place in the rest, so no click lands there.
     hiddenStart: { letterSpacing: '0px', ...injectCss('font-size: 0 !important;') },
     // VS Code skips a background or a selection that starts or ends where it cannot measure, and the end of a line is such a place for a selection, so the rest that starts or ends a line stays in the line. A picture that another kind draws inside the rest is an element without text, and stays as well.
-    hiddenRest: { letterSpacing: '0px', ...injectCss('&:not(:empty) { display: none; } &:first-child:not(:empty) { display: inline; font-size: 0 !important; margin-right: 1.5px; } &:last-child { display: inline; font-size: 0 !important; }') },
+    hiddenRest: { letterSpacing: '0px', ...injectCss('&:not(:empty) { display: none; } &:first-child:not(:empty) { display: inline; font-size: 0 !important; margin-right: 1.5px; } &:nth-last-child(1 of :not(:empty)) { display: inline; font-size: 0 !important; }') },
 };
-
-// Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
-export function styleQuoteRows(line: string, start: string): string {
-    const first = `.view-line:not(:has(> span > ${start})) > span > ${line}:not(${line} ~ ${line}):not(&)`;
-    return `${first} { margin-left: 8px; } ${first}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`;
-}
 
 export function createMarkupTypes(): Map<string, vscode.TextEditorDecorationType> {
     return new Map(Object.entries(STYLES).map(([kind, style]) => [
