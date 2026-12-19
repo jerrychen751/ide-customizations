@@ -556,6 +556,12 @@
         "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
       },
       {
+        "key": "ctrl+]",
+        "mac": "cmd+]",
+        "command": "noop",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
         "key": "ctrl+j",
         "command": "noop",
         "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"

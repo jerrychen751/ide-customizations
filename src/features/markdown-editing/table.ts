@@ -192,11 +192,11 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     }
                     return undefined;
                 };
-                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines. Lines that are very close are better than columns that move, and than the source.
+                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines and leaves no column much too wide. Lines that are very close are better than columns that move, and than the source.
                 const kept = keep() ?? (marks.length > 0 ? keep(CLOSEST_LINES) : undefined);
                 if (kept && marks.length > 0) return { layout: kept, isKept: true };
                 const planned = plan();
-                return kept && planned && countLines(kept) <= countLines(planned) ? { layout: kept, isKept: true } : { layout: planned ?? plan(CLOSEST_LINES) };
+                return kept && planned && countLines(kept) <= countLines(planned) && kept.widths.every((width, column) => width <= planned.widths[column] * 1.5) ? { layout: kept, isKept: true } : { layout: planned ?? plan(CLOSEST_LINES) };
             };
             const countLines = ({ lines }: TableLayout) => lines.reduce((sum, count) => sum + count, 0);
             const prefix = text.slice(firstLine, table.rows[0].from);
@@ -444,7 +444,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     return `z-index: 2; pointer-events: none; left: 0 !important; width: 100cqw !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% 100% no-repeat; .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
                 };
 
-                const { from, lines } = table.rows[row];
+                const { from, to, lines } = table.rows[row];
                 const lineFrom = text.lastIndexOf('\n', from - 1) + 1;
                 const lineStarts = narrowest ? findLineStarts(lines[0], findWrapColumn(narrowest.columns), tabSize) : [];
                 const targets: ClickTarget[] = [];
@@ -472,6 +472,8 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                         // VS Code takes a click to the nearest place that it can measure, so the place behind the text of a cell must measure where the text ends, and the ones after it nowhere. The character behind the text, a space or a pipe, belongs to the piece as well for that, and the rest up to the next cell is gone. Behind a hidden symbol that is only needed where the next cell follows right behind the pipe.
                         const hasNext = next === units.length && (closing ? cells[column + 1]?.span.from === source.to + 1 : /[ \t|]/.test(text[source.to] ?? ''));
                         addTarget(source.from, hasNext ? source.to + 1 : source.to, `piece ${column} ${k}`);
+                        // A target for the whole row stands behind the first or in front of the last character of the row. Between two pieces it is in none of them.
+                        if (pieceFrom === from + 1 || pieceFrom === to - 1) addTarget(pieceFrom - 1, pieceFrom + 1, `edge ${column} ${k}`);
                         if (hasNext) {
                             addTarget(source.to, source.to + 1, `symbol ${(positions[column][next] - positions[column][first]) * 2}`);
                             const nextCell = cells[column + 1]?.span.from ?? 0;
@@ -676,6 +678,8 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
             // The first stretch of a piece that starts its line reaches to the left edge of the cell. The target for the whole row can be between the two.
             rules: (target, nameTarget) => drawn(`:is(${nameTarget('marker 0')}, ${nameTarget('marker 0')} + :empty) + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`),
         };
+        // The place between two pieces, where the second one starts. The numbers are the ones of that piece.
+        case 'edge': return { source: `--next: calc(var(--l${first}) + 1px + (var(--pad) + mod(var(--v${first}-${second}), 4096) / 2) * 1ch);` };
         // The whole source of a piece, drawn or not. The numbers are its column and its place among the pieces of its cell. Its text is drawn from --x on.
         case 'piece': return { source: `--v: var(--v${first}-${second}); --w: var(--w${first}-${second}, 0); --l: var(--l${first}); --e: ${first === 0 ? '0px' : `var(--l${first})`}; --x: calc(var(--l) + 1px + (var(--pad) + mod(var(--v), 4096) / 2) * 1ch);` };
         // The first character of a hidden symbol. VS Code takes a click to the nearest place that it can measure, so the place in front of a symbol measures where the symbol is in the drawn text, and not where its source is laid out. The numbers are twice the columns in front of the symbol in its piece, and whether the symbol is one character long: the place behind such a symbol is one more that VS Code can measure, and the two must not measure the same, so the symbol is almost a pixel to the left.
@@ -723,7 +727,7 @@ export function styleLines(rowStart: string, rowEnd: string): string {
     return `@container style(--d: block) {
             .view-line > span:not(&) { display: inline-block; width: 100cqw; height: 0; position: absolute !important; top: 0 !important; bottom: auto !important; left: 0; font-size: 0; line-height: 0; pointer-events: none; }
             .view-line > span:has(> ${rowEnd}):not(&) { height: 1px; }
-            .view-line > span > ${edge}:not(&) { margin: 0 calc(0px - var(--x, 0px)) 0 var(--x, 0px); font-size: var(--f) !important; vertical-align: top; }
+            .view-line > span > ${edge}:not(&) { --at-x: var(--x, var(--next, 0px)); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); font-size: var(--f) !important; vertical-align: top; }
             .view-line > span:not(:has(> ${edge})):not(&) { height: calc(1px - min(1px, anchor-size(var(--at) height, 0px))); position: var(--place, absolute) !important; top: anchor(var(--at) top, calc(anchor(var(--ab) bottom, -99999px) - var(--b))) !important; left: anchor(var(--at) left, anchor(var(--ab) left, 0px)); z-index: 2; }
             .view-line > span:not(:has(> ${edge})):has(> span:hover):not(&) { z-index: 3; }
             .view-line:not(&)::before { content: ''; position: absolute; left: 0; top: var(--m); width: 100%; height: 1px; z-index: 4; pointer-events: auto; transition: visibility 0s 1ms; }

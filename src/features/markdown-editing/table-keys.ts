@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { collectMarkup, listTables, type Markup, type Span, type Table } from './markup.ts';
-import { applyEdits, canStartCell, type CellPlace, type Edit, findCell, findColumnGoal, findEdges, findGoal, findHeldTable, findLineEnd, findPadding, fitEdit, guardPipe, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readPrefix, readSheet, type RowGoal, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from './table-cursor.ts';
+import { applyEdits, canStartCell, type CellPlace, type Edit, findCell, findColumnGoal, findEdges, findGoal, findHeldTable, findLineEnd, findPadding, fitEdit, guardPipe, hasOuterPipe, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readPrefix, readSheet, type RowGoal, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from './table-cursor.ts';
 import { measureCharacter } from './table-layout.ts';
 
 interface TableKeys extends vscode.Disposable {
@@ -70,14 +70,16 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     // The lines of the table that shows as source. They move along with the edits above them and in them.
     let sourceLines: { document: vscode.TextDocument; lines: Span } | undefined;
     // Where the cursors were before they last moved, which tells the way a cursor was going.
-    let lastActives: { document: vscode.TextDocument; version: number; offsets: number[] } | undefined;
+    let lastActives: { editor: vscode.TextEditor; version: number; offsets: number[] } | undefined;
     // The line of the cursor, and the column that it goes up and down in outside of the tables.
     let lastLine: number | undefined;
     let lastColumn = 0;
     // Where the cursors that go up and down want to be in every row, so that a short cell or a short row on the way does not keep them to the left.
     let goals: { actives: number[]; values: RowGoal[] } | undefined;
     // The whole lines that the mouse began to select, with the number of a line or a third click, and where the selection starts since it was snapped to the cells.
-    let pressed: { document: vscode.TextDocument; version: number; lines: Span; anchor: number } | undefined;
+    let pressed: { document: vscode.TextDocument; version: number; time: number; anchor: number; selected: Ends; lines?: Span } | undefined;
+    // When the mouse last put a cursor or selected a word.
+    let clickTime = 0;
     // What the last delete left behind: the text, the cursor, and the rows that it took all text out of. Deletes that follow each other are undone together, as VS Code does with its own.
     let lastDelete: { text: string; active: number; rows?: Span; isNewRow?: boolean } | undefined;
     // The file in front as it was when its cursors last moved or its text last changed, with its drawn tables.
@@ -432,11 +434,21 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const whole = spans.find(({ lines }) => block.from <= lines.from && lines.to <= block.to)?.table;
         if (whole) {
             const isBlank = (line: number) => line >= 0 && line < document.lineCount && /^[\s>]*$/.test(document.lineAt(line).text);
+            // The blank lines around the table stay between the paragraphs.
+            while (isBlank(block.from)) block.from++;
+            while (isBlank(block.to)) block.to--;
             const step = isUp ? -1 : 1;
             const next = isUp ? block.from - 1 : block.to + 1;
             const line = isBlank(next) ? next + step : next;
             if (line < 0 || line >= document.lineCount || isBlank(line)) return undefined;
-            const [moving, passed] = [readSpan(block), readSpan(spans.find(({ lines }) => lines.from <= line && line <= lines.to)?.lines ?? { from: line, to: line })];
+            // It passes a whole paragraph, list or block of code at once, because a blank line goes in between.
+            const markups = parseDocument(document);
+            const isHeading = (number: number) => markups.some(({ kind, from }) => kind.startsWith('heading') && document.positionAt(from).line === number);
+            const isInBlock = (number: number) => !isBlank(number) || markups.some(({ kind, from, to }) => (kind === 'codeBlock' || kind === 'formula') && from <= document.offsetAt(new vscode.Position(number, 0)) && document.offsetAt(new vscode.Position(number, 0)) < to);
+            const isTable = (number: number) => spans.some(({ lines }) => lines.from <= number && number <= lines.to);
+            let last = line;
+            while (!isHeading(last) && last + step >= 0 && last + step < document.lineCount && isInBlock(last + step) && !isHeading(last + step) && isTable(last + step) === isTable(line)) last += step;
+            const [moving, passed] = [readSpan(block), readSpan({ from: Math.min(line, last), to: Math.max(line, last) })];
             const written = text.slice(passed.from, passed.to);
             const gap = `${lineEnd}${whole.isInQuote ? '>' : ''}${lineEnd}`;
             const shift = isUp ? passed.from - moving.from : written.length + gap.length;
@@ -525,11 +537,18 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     // Remembers the cells that a selection goes through, because the text in the clipboard does not tell a cell from a text with a pipe in it.
     const readCopied = () => {
         const editor = vscode.window.activeTextEditor;
-        const [selection, ...others] = (editor && readSelections(editor, findDrawnTables(editor))) ?? [];
+        const tables = editor ? findDrawnTables(editor) : [];
+        const [selection, ...others] = (editor && readSelections(editor, tables)) ?? [];
         copied = undefined;
-        if (!selection?.isSpanning || others.length > 0 || !selection.anchorPlace || selection.anchorPlace.table !== selection.activePlace?.table) return;
-        const { from, to, anchorPlace: { table } } = selection;
+        if (!selection?.isSpanning || others.length > 0) return;
+        const { from, to } = selection;
         const text = editor!.document.getText();
+        const table = findCell(tables, from)?.table;
+        if (!table) return;
+        // A selection of the last rows can end at the start of the line below the table.
+        const { top, bottom } = findEdges(text, table);
+        const isToEnd = from > top && to > bottom && text.slice(bottom, to).trim() === '';
+        if (!isToEnd && findCell(tables, to)?.table !== table) return;
         const cells = table.rows.flatMap((row, i) => row.cells.flatMap((cell, column) => {
             const part = { from: Math.max(from, cell.from), to: Math.min(to, cell.to) };
             return from > cell.room.to || to < cell.room.from ? [] : [{ row: i, column, text: text.slice(part.from, Math.max(part.from, part.to)), isWhole: from <= cell.from && to >= cell.to }];
@@ -590,14 +609,15 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
 
     // The lines of a pasted text that are rows of a table.
     const readRows = ({ alignments, rows }: Table, pasted: string): string[] | undefined => {
-        const lines = pasted.trimEnd().split(/\r?\n/);
+        // The first row of a table in a list comes with the bullet or the number of its item.
+        const lines = pasted.trimEnd().split(/\r?\n/).map((line) => line.replace(/^([ \t>]*)([-*+]|\d+[.)])\s+(?=\|)/, '$1'));
         // A text with pipes of its own can look like a row, and so can a line that does not start with a pipe, such as a shell command. Such a line is one only in a table whose own rows have no pipe at the start, and has as many cells as the table.
-        const isBare = !/^[\s>]*\|/.test(rows[0].lines[0]);
-        const isRow = (line: string) => {
-            const isPiped = /^[ \t>]*\|/.test(line);
+        const isBare = !hasOuterPipe(rows[0].lines[0]);
+        const isMeant = (line: string) => {
+            const isPiped = hasOuterPipe(line);
             return line.includes('|') && (splitRow(line).length === alignments.length ? isPiped || (isBare && pasted.endsWith('\n') && !line.includes('\t')) : isPiped && /[^\s>|]/.test(line) && (pasted.endsWith('\n') || lines.length > 1));
         };
-        if (!lines.every(isRow)) return undefined;
+        if (!lines.every(isMeant)) return undefined;
         // The line of dashes of a whole table stays out.
         return lines.filter((line, i) => i !== 1 || !isDashes(line)).map((line) => line.slice(readPrefix(line).length).trimEnd());
     };
@@ -718,13 +738,13 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             redone = undefined;
             return again;
         }
-        const previous = lastActives?.document === document && lastActives.version === document.version && lastActives.offsets.length === editor.selections.length ? lastActives.offsets : undefined;
+        const previous = lastActives?.editor === editor && lastActives.version === document.version && lastActives.offsets.length === editor.selections.length ? lastActives.offsets : undefined;
         const findTable = ({ line }: vscode.Position) => spans.find(({ lines }) => lines.from <= line && line <= lines.to)?.table;
         const snap = (position: vscode.Position, direction: -1 | 0 | 1) => {
             const [offset, table] = [document.offsetAt(position), findTable(position)];
             const place = table && findCell([table], offset);
             // The mouse can put a cursor or the end of a selection behind the space next to a pipe, which is drawn nowhere, and so can a key that comes from outside of the cell.
-            if (place && (isClick || (kind === vscode.TextEditorSelectionChangeKind.Keyboard && previous?.every((from) => findCell([table], from)?.cell !== place.cell)))) return Math.min(offset, findPadding(place.cell));
+            if (place && (isClick || ((kind === vscode.TextEditorSelectionChangeKind.Keyboard || editor.selections.every(({ isEmpty }) => isEmpty)) && previous?.every((from) => findCell([table], from)?.cell !== place.cell)))) return Math.min(offset, findPadding(place.cell));
             return !table || place ? offset : snapCursor(table, offset, direction);
         };
         const snapped = editor.selections.map((selection, i) => {
@@ -733,39 +753,51 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             // The end of a selection comes into a table from the line next to it. From further away it is Select All, or a selection up to the start or the end of the file.
             const isStep = cameFrom && (selection.isEmpty ? cameFrom.line !== active.line : Math.abs(cameFrom.line - active.line) === 1 && !findTable(cameFrom));
             const entered = isStep && kind === vscode.TextEditorSelectionChangeKind.Keyboard ? findEnteredPlace(document, tables, previous![i], active) : undefined;
+            const isHeld = isClick && pressed?.document === document && pressed.version === document.version && pressed.anchor === document.offsetAt(selection.anchor);
             if (selection.isEmpty) {
-                if (isClick) pressed = undefined;
+                // While the button is down after a third click or on the number of a line, VS Code takes every move of the mouse as a drag from where the selection starts. One that stays in the line would select nothing.
+                if (isHeld && findTable(active) && Date.now() - pressed!.time < 500) {
+                    pressed = { ...pressed!, time: Date.now(), anchor: pressed!.selected.anchor };
+                    return pressed.selected;
+                }
+                if (isClick && !isHeld) pressed = undefined;
+                if (isClick) clickTime = Date.now();
                 if (entered !== undefined) return { anchor: entered, active: entered };
                 // A cursor that a key was moving along its line goes on to the next cell that way.
                 const offset = snap(active, !isClick && cameFrom?.line === active.line ? Math.sign(active.character - cameFrom.character) as -1 | 0 | 1 : 0);
                 return { anchor: offset, active: offset };
             }
             const [anchorNow, activeNow] = [document.offsetAt(selection.anchor), entered ?? document.offsetAt(active)];
-            const { lines } = isClick && pressed?.document === document && pressed.version === document.version && pressed.anchor === anchorNow ? pressed : {};
-            // A drag over the numbers of lines goes on from the cell that the first line was snapped to.
+            // A drag over the numbers of lines goes on from the cell that the first line was snapped to, and always ends at the start of a line.
+            const lines = isHeld && active.character === 0 ? pressed!.lines : undefined;
             const anchor = !lines ? anchorNow : activeNow <= lines.from ? lines.to : lines.from;
             const isReversed = anchor > activeNow;
             const [first, last] = [Math.min(anchor, activeNow), Math.max(anchor, activeNow)];
             const [start, end] = [document.positionAt(first), document.positionAt(last)];
             const isToLineStart = end.character === 0 && end.line > start.line;
-            // A third click selects the whole line, pipes included. In a table it selects the text of the cell that the click was in.
-            const clicked = isClick && cameFrom?.line === start.line && start.character === 0 && (isToLineStart ? end.line === start.line + 1 : end.isEqual(document.lineAt(end.line).range.end)) ? findCell(tables, previous![i])?.cell : undefined;
-            if (clicked) return { anchor: clicked.from, active: clicked.to };
-            const follow = (snapped: Ends): Ends => {
-                const pressedLines = lines ?? (start.character === 0 && isToLineStart ? { from: first, to: last } : undefined);
-                if (isClick) pressed = pressedLines && { document, version: document.version, lines: pressedLines, anchor: snapped.anchor };
-                return snapped;
+            const isWholeLine = start.character === 0 && (isToLineStart || end.isEqual(document.lineAt(end.line).range.end));
+            const press = (selected: Ends, pressedLines?: Span): Ends => {
+                pressed = { document, version: document.version, time: Date.now(), anchor: selected.anchor, selected: lines ? pressed!.selected : selected, lines: pressedLines };
+                return selected;
             };
-            // A selection that ends at the start of a line ends after the line above. At the first line of a table it has nothing of the table in it.
-            const isInTable = isToLineStart && findTable(end) !== undefined && findTable(end.translate(-1)) === findTable(end);
+            // A third click selects the whole line, pipes included, as a click on the number of the line does. In a table it selects the text of the cell that the click was in.
+            const clicked = isClick && isWholeLine && cameFrom?.line === start.line && end.line <= start.line + 1 && Date.now() - clickTime < 600 ? findCell(tables, previous![i])?.cell : undefined;
+            if (clicked) return press({ anchor: clicked.from, active: clicked.to });
+            if (isClick && !isWholeLine) clickTime = Date.now();
             // A whole table keeps its outer pipes, so that it can be copied and deleted.
             const isWhole = (position: vscode.Position) => spans.some(({ table, top, bottom }) => table === findTable(position) && first <= top && last >= bottom);
+            // A selection that ends at the start of a line ends after the line above. At the first line of a table it has nothing of the table in it. Below the last row a key has to get out of the table, but the mouse means the row.
+            const tableAbove = isToLineStart ? findTable(end.translate(-1)) : undefined;
+            const isInTable = tableAbove !== undefined && (findTable(end) === tableAbove || (isClick && findTable(start) === tableAbove && !isWhole(start)));
             const from = isWhole(start) ? first : snap(start, 1);
             const to = isWhole(end) || (isToLineStart && !isInTable) ? last : snap(isInTable ? document.lineAt(end.line - 1).range.end : end, -1);
             // Between two cells there is nothing to select, but a search can find a pipe there, and goes on from what is selected.
             if (from > to && kind !== vscode.TextEditorSelectionChangeKind.Keyboard && !isClick) return { anchor, active: activeNow };
             if (from > to) return isReversed ? { anchor: from, active: from } : { anchor: to, active: to };
-            return follow(isReversed ? { anchor: to, active: from } : { anchor: from, active: to });
+            const snapped = isReversed ? { anchor: to, active: from } : { anchor: from, active: to };
+            if (isClick && (lines || isWholeLine)) return press(snapped, lines ?? { from: first, to: last });
+            if (isClick) pressed = undefined;
+            return snapped;
         });
         return snapped.some(({ anchor, active }, i) => anchor !== document.offsetAt(editor.selections[i].anchor) || active !== document.offsetAt(editor.selections[i].active)) ? snapped : undefined;
     };
@@ -797,7 +829,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const repairTables = (event: vscode.TextDocumentChangeEvent, before = settled) => {
         const { document, contentChanges, reason } = event;
         const editor = vscode.window.activeTextEditor;
-        if (!editor || editor.document !== document || before?.document !== document || document.version !== before.version + 1 || reason !== undefined || before.tables.length === 0) return;
+        if (!editor || editor.document !== document || before?.document !== document || document.version !== before.version + 1 || reason !== undefined || (before.tables.length === 0 && !contentChanges.some(({ text: written }) => written.includes('|') && written.includes('\n')))) return;
         const { text, tables } = before;
         const changes = contentChanges.map(({ rangeOffset: from, rangeLength, text: written }) => ({ from, to: from + rangeLength, text: written })).sort((a, b) => a.from - b.from);
         // Another extension can change the file anywhere. What the user does is at a cursor.
@@ -815,8 +847,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (!/[\n|]/.test(part.text)) return true;
             const [first, ...others] = part.text.split(/\r?\n/);
             const rest = /^[^\r\n]*/.exec(text.slice(part.to))![0];
-            const isPiped = /^[\s>]*\|/.test(start.table.rows[0].lines[0]);
-            return /^\s*\|?\s*$/.test(rest) && start.column + splitRow(`|${first}${others.length > 0 ? '' : rest}`).length <= start.table.alignments.length && others.every((line) => (isPiped ? /^[\s>]*\|/.test(line) : line.includes('|')));
+            const isPiped = hasOuterPipe(start.table.rows[0].lines[0]);
+            return /^\s*\|?\s*$/.test(rest) && start.column + splitRow(`|${first}${others.length > 0 ? '' : rest}`).length <= start.table.alignments.length && others.every((line) => (isPiped ? hasOuterPipe(line) : line.includes('|')));
         };
         const isPasted = changes.length === 1 && change.text.length > 1 && /[\t\n|]/.test(change.text) && (!isLines || (place && lastPlace && change.text.includes('\t'))) && (place ?? lastPlace) !== undefined && !isLoose(change);
         const fits = changes.map((part) => (
@@ -880,7 +912,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const line = editor?.selection.active.line;
         // The line below the table belongs to it while the user types a new row there, but not the next one.
         const end = (editor && findSourceTables(editor).map((table) => findLines(editor.document, table).to + 1).at(-1)) ?? -1;
-        if (sourceLines && (line === undefined || line < sourceLines.lines.from || line > Math.min(sourceLines.lines.to, end))) {
+        // The user can look at another file and come back.
+        if (line !== undefined && sourceLines?.document === editor!.document && (line < sourceLines.lines.from || line > Math.min(sourceLines.lines.to, end))) {
             sourceLines = undefined;
             redraw();
         }
@@ -899,7 +932,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         // A short line on the way does not change the column that a cursor goes up or down in.
         if (active && !(kind === vscode.TextEditorSelectionChangeKind.Keyboard && active.line !== lastLine && active.character <= lastColumn)) lastColumn = active.character;
         lastLine = active?.line;
-        lastActives = editor && { document: editor.document, version: editor.document.version, offsets: editor.selections.map(({ active }) => editor.document.offsetAt(active)) };
+        lastActives = editor && { editor, version: editor.document.version, offsets: editor.selections.map(({ active }) => editor.document.offsetAt(active)) };
     };
 
     const commands = { move: moveCursor, goToCell, addCursor, addRow, changeRows, insert: insertText, delete: deleteText, copy, cut, paste, undoCursor, editAsSource };

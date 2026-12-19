@@ -191,9 +191,13 @@ test('keeps a table apart from the text next to it', () => {
     assert.equal(separate(`${rows}«»`, '| e |'), `${rows}| e |`);
     assert.equal(separate(`${rows}«\n»# Next`, ''), `${rows}# Next`);
     assert.equal(separate(`${rows}\n«»`, 'x'), `${rows}\nx`);
+    // Only a list that starts with 1 can follow a table without a blank line.
+    assert.equal(separate(`${rows}«\n»1. Next`, ''), `${rows}1. Next`);
+    assert.equal(separate(`${rows}«\n»2. Next`, ''), `${rows}\n2. Next`);
     // Without a pipe at the start of the rows, only a line with a pipe in it is one.
     assert.equal(separate('a | b\n--|--\nc | d\n«»', 'e'), 'a | b\n--|--\nc | d\n\ne');
     assert.equal(separate('a | b\n--|--\nc | d\n«»', 'e | f'), 'a | b\n--|--\nc | d\ne | f');
+    assert.equal(separate('名 | 值\n--|--\nc | d\n«»', 'e | f'), '名 | 值\n--|--\nc | d\ne | f');
     // A row on the only blank line below a table, and rows that go away together with that line.
     assert.equal(separate(`${rows}«»\nNext.`, '|'), `${rows}|\n\nNext.`);
     assert.equal(separate(`${rows}«»\r\nNext.`.replace(/(?<!\r)\n/g, '\r\n'), '|'), `${rows}|\n\nNext.`.replace(/\n/g, '\r\n'));
@@ -203,6 +207,12 @@ test('keeps a table apart from the text next to it', () => {
     // The line between two tables keeps them apart, and a line that is the header of the next table is no row of this one.
     assert.equal(separate(`${rows}«\n»${rows}`, ''), `${rows}\n${rows}`);
     assert.equal(separate(`a | b\n«x\n\n»${rows}`, ''), `a | b\n\n${rows}`);
+    assert.equal(separate(`a | b\n«\n»${rows}`, ''), `a | b\n\n${rows}`);
+    assert.equal(separate(`a | b«\n»\n${rows}`, ''), `a | b\n\n${rows}`);
+    // A whole table that goes in above a text does not take it in.
+    assert.equal(separate('Text.\n\n«»Next.', rows), `Text.\n\n${rows}\nNext.`);
+    assert.equal(separate('Text.\n\n«»# Next', rows), `Text.\n\n${rows}# Next`);
+    assert.equal(separate('```\n«»Next.\n```', rows), `\`\`\`\n${rows}Next.\n\`\`\``);
     assert.equal(separate(`${rows.trimEnd()}«\n\n»${rows}`, ''), `${rows}\n${rows}`);
     assert.equal(separate(`${rows}«»\n${rows}`, '| e | f |'), `${rows}| e | f |\n\n${rows}`);
     const held = (marked: string, isForward: boolean) => findHeldTable(marked.replace('^', ''), listTables(collectMarkup(marked.replace('^', ''))), marked.indexOf('^'), isForward) !== undefined;

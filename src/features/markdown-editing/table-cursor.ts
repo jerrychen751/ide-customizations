@@ -218,7 +218,10 @@ export function coverText(text: string, tables: Table[], { from, to }: Span): (E
         }
         start = bottom + (text[bottom] === '\r' ? 2 : 1);
     }
-    add({ from: start, to });
+    // The rest of a line of a quote stays in the quote.
+    const lineStart = text.lastIndexOf('\n', to - 1) + 1;
+    const prefix = start > from && lineStart >= start ? readPrefix(text.slice(lineStart, to)) : '';
+    if (start < to) parts.push({ from: start, to, text: prefix.includes('>') ? prefix : '', cursor: 0 });
     return parts;
 }
 
@@ -232,23 +235,31 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
         const line = lineEnd ? /^[^\r\n]*/.exec(source.slice(start))![0] : '';
         return { start, line: line.trimEnd(), end: start + line.length };
     };
+    const lineEnd = findLineEnd(text);
+    const readLineAbove = (source: string, start: number) => source.slice(source.lastIndexOf('\n', start - 2) + 1, start).trimEnd();
+    // A whole table that goes in right above a text would take it in as a row. In a block of code it is no table.
+    const added = edits.filter(({ text: written }) => written.endsWith('\n') && written.split('\n').some(isDashes) && written.split('\n').at(-2)!.includes('|')).flatMap((edit) => {
+        const from = move(edit.from) + edit.text.length;
+        const line = /^[^\r\n]*/.exec(result.slice(from))![0].trim();
+        const isInCode = (result.slice(0, from).match(/^[ \t>]*(```|~~~)/gm)?.length ?? 0) % 2 === 1;
+        return isRow(line) && !line.includes('|') && !isInCode ? [{ from, to: from, text: lineEnd, isAboveCursor: true }] : [];
+    });
     return tables.flatMap((table) => {
         const { top, bottom } = findEdges(text, table);
         // The header went away, or the last rows with the line break below them.
         if (edits.some(({ from, to, text: written }) => (from < bottom && to > bottom && (from <= top || written !== '')) || (from < top && to > top))) return [];
         const cut = edits.find(({ from, to }) => from < bottom && to > bottom);
         const end = cut ? result.slice(0, move(cut.from)).replace(/\r?\n$/, '').length : move(bottom);
-        const lineEnd = findLineEnd(text);
         // Lines that went in right above the table.
         const pushed = edits.filter(({ from, to, text: written }) => from === top && to === top && written.endsWith('\n')).reduce((sum, { text: { length } }) => sum + length, 0);
         const start = move(top) + pushed;
         const isCut = start > 0 && result[start - 1] !== '\n';
-        const lineAbove = result.slice(0, start).split(/\r?\n/).at(isCut ? -1 : -2) ?? '';
         // A line with a pipe would be the header of the table. It gets there with new lines, or when the lines below it go away.
-        const isNew = pushed > 0 || edits.some(({ from, to }) => from < top && to === top);
+        const lineAbove = readLineAbove(result, start);
+        const isNew = pushed > 0 || lineAbove !== readLineAbove(text, top);
         const gap = `${isCut ? lineEnd : ''}${isNew && lineAbove.includes('|') ? `${readPrefix(lineAbove).trimEnd()}${lineEnd}` : ''}`;
         const above = gap ? [{ from: start, to: start, text: gap, isAboveCursor: !isCut }] : [];
-        const isPiped = /^[^|\w]*\|/.test(table.rows[0].lines[0]);
+        const isPiped = hasOuterPipe(table.rows[0].lines[0]);
         const readText = (line: string) => (table.isInQuote ? line.slice(readPrefix(line).length) : line.trim());
         // A line that starts with a pipe is meant as a row. Without a pipe at its start it can only be meant as one where the rows of the table have none either.
         const isMeant = (line: string) => line.startsWith('|') || (!isPiped && line.includes('|') && edits.every(({ from, to }) => from === to));
@@ -258,7 +269,7 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
         const isHeader = ({ line, end: lineStop }: typeof below) => line.includes('|') && isDashes(readLineBelow(result, lineStop).line);
         while (isMeant(readText(below.line)) && !isHeader(below)) below = readLineBelow(result, below.end);
         return isRow(readText(below.line)) ? [...above, { from: below.start, to: below.start, text: `${readPrefix(below.line).trimEnd()}${lineEnd}`, isAboveCursor: true }] : above;
-    }).filter(({ from }, i, all) => all.findIndex((other) => other.from === from) === i);
+    }).concat(added).filter(({ from }, i, all) => all.findIndex((other) => other.from === from) === i);
 }
 
 export function applyEdits(text: string, edits: Edit[]): string {
@@ -292,9 +303,9 @@ export function findHeldTable(text: string, tables: Table[], offset: number, isF
     });
 }
 
-// Whether a line right below a table is one more row of it. A line that starts a block of its own, such as a heading or a list, is not.
+// Whether a line right below a table is one more row of it. A line that starts a block of its own, such as a heading or a list, is not. Only a list that starts with 1 can follow a text without a blank line.
 function isRow(line: string): boolean {
-    return line !== '' && !/^(#{1,6}\s|>|[-*+]\s|\d+[.)]\s|```|~~~)/.test(line);
+    return line !== '' && !/^(#{1,6}\s|>|[-*+]\s|1[.)]\s|```|~~~)/.test(line);
 }
 
 // The start of the first line of a table and the end of its last line.
@@ -312,6 +323,11 @@ export function keepCell(text: string, { from: start, cells }: Table['rows'][num
     if (cells.length > 1 && from <= cells[0].from && to >= cells[0].to && !text.slice(start, cells[0].room.from).includes('|')) return { text: '| ', cursor: 2 };
     const last = cells.at(-1);
     return cells.length > 1 && from <= last!.from && to >= last!.to && text[last!.room.to] !== '|' ? { text: '|', cursor: 0 } : { text: '', cursor: 0 };
+}
+
+// Whether a row has a pipe in front of its first cell. A table can start right behind the bullet or the number of a list item.
+export function hasOuterPipe(line: string): boolean {
+    return /^[\s>]*([-*+]\s+|\d+[.)]\s+)?\|/.test(line);
 }
 
 // What is in front of the first pipe of a row, as in a quote or a list.
