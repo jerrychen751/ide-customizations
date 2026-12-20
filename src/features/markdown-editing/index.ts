@@ -226,7 +226,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         for (const editor of vscode.window.visibleTextEditors) {
             const { rowsAtRest } = drawn.get(editor) ?? {};
             if (!rowsAtRest) continue;
-            const measureDistance = ({ line }: { line: number }) => Math.abs(line - editor.selection.active.line);
+            // The rows in view come first.
+            const measureDistance = ({ line }: { line: number }) => Math.abs(line - editor.selection.active.line) + (editor.visibleRanges.some(({ start, end }) => start.line <= line && line <= end.line) ? 0 : editor.document.lineCount);
             const old = [...rowsAtRest].filter(([, { version }]) => version !== editor.document.version).sort(([, a], [, b]) => measureDistance(a) - measureDistance(b));
             for (const [key] of old.slice(0, 8)) rowsAtRest.delete(key);
             if (old.length > 8) typingTimer ??= setTimeout(finishTyping, 70);
