@@ -441,9 +441,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const positions = cells.map((content) => (content?.units ?? []).reduce((sums, { width }) => [...sums, sums.at(-1)! + width], [0]));
                 const lastCell = cells.filter(Boolean).length - 1;
                 const bucketPlaces: (string | undefined)[] = [];
-                // VS Code takes a click to the nearest place that it can measure. For a click on the button below the table that must not be the place in front of the last pipe, where the text can end. So the place behind the pipe, which is the one that the button stands for, measures the same.
+                // VS Code takes a click to the nearest place that it can measure. The place in front of the last pipe, where the text can end, is for clicks in the cell, and the one behind the pipe stands for a button. Where no space is between the two, both measure the same, so that a click on either stays where it is.
                 const tails: (string | undefined)[] = [];
-                const isTight = row === table.rows.length - 1 && cells[lastCell]?.units.at(-1)?.end === table.rows[row].to - 1;
+                const isTight = lastCell >= 0 && cells[lastCell]!.span.to === table.rows[row].cells[lastCell].room.to;
                 // The cursors of the row, each in front of a unit of its cell, and where the picture of the cursors draws them at each width: as far below the top of the lines of the row as top says, and as far above their bottom as bottom says.
                 const carets = cells.flatMap((content, column) => (content?.hasEnd ? findCarets(content.cell, content.units).map((slot) => ({ column, slot })) : []));
                 const caretSpots: ({ top: number; bottom: number; left: string; height: number }[] | undefined)[] = [];
@@ -496,7 +496,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     bucketPlaces[i] = `--n: ${height - lineHeight}; --tt: ${rowTop}px; --g: ${layout.heights[row]}px; --y: ${textTop}px; --h: ${layout.lineHeight}px; ${places}`;
                     if (isTight) {
                         const { units } = cells[lastCell]!;
-                        const { start, end, shift } = measureLine(lastCell, findLine(lastCell, units.length - 1));
+                        const { start, end, shift } = units.length > 0 ? measureLine(lastCell, findLine(lastCell, units.length - 1)) : { start: 0, end: 0, shift: 0 };
                         tails[i] = `--tail: calc(${indent + widths.slice(0, lastCell).reduce((sum, width) => sum + width + padding, 0) + padding / 2 + shift + positions[lastCell][end] - positions[lastCell][start]}ch + ${lastCell + 1}px);`;
                     }
                     caretSpots[i] = carets.map(({ column, slot }) => {
@@ -544,8 +544,11 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const { units } = content;
                     for (const { kind, from, to } of table.rows[row].cells[column].inside) if (kind === 'image') addTarget(from, to, 'picture');
                     // A cell without text is one box.
-                    if (units.length === 0) addTarget(content.span.from, content.span.from, `cell ${column}`);
-                    else pieces[column].forEach((first, k) => {
+                    if (units.length === 0) {
+                        const place = content.span.from;
+                        for (const key of ['marker 0', `cell ${column}`]) addTarget(place, place, key);
+                        if (place === from + 1 || place === to - 1) addTarget(place - 1, place + 1, `edge ${column} 0`);
+                    } else pieces[column].forEach((first, k) => {
                         const next = pieces[column][k + 1] ?? units.length;
                         // The stretches of source that are drawn, each with the columns in front of it in the piece.
                         const parts = units.slice(first, next).flatMap(({ at, end, width, target }, i) => {
@@ -560,8 +563,8 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                         const symbols = Array.from({ length: next - first + 1 }, (_unit, i) => ({ from: i === 0 ? source.from : units[first + i - 1].end, to: first + i === next ? source.to : units[first + i].at, q: positions[column][first + i] - positions[column][first] })).filter((symbol) => symbol.from < symbol.to);
                         // The last character of the symbol behind the text of a cell takes the clicks in the room behind the text, so that they land behind the symbol.
                         const closing = next === units.length ? symbols.find((symbol) => symbol.from === pieceTo) : undefined;
-                        // VS Code takes a click to the nearest place that it can measure, so the place behind the text of a cell must measure where the text ends, and the ones after it nowhere. The character behind the text, a space or a pipe, belongs to the piece as well for that, and the rest up to the next cell is gone. Behind a hidden symbol that is only needed where the next cell follows right behind the pipe.
-                        const hasNext = next === units.length && (closing ? cells[column + 1]?.span.from === source.to + 1 : /[ \t|]/.test(text[source.to] ?? ''));
+                        // VS Code takes a click to the nearest place that it can measure, so the place behind the text of a cell must measure where the text ends, and the ones after it nowhere. The character behind the text, a space or a pipe, belongs to the piece as well for that, and the rest up to the next cell is gone.
+                        const hasNext = next === units.length && /[ \t|]/.test(text[source.to] ?? '');
                         addTarget(source.from, hasNext ? source.to + 1 : source.to, `piece ${column} ${k}`);
                         // A target for the whole row stands behind the first or in front of the last character of the row. Between two pieces it is in none of them.
                         if (pieceFrom === from + 1 || pieceFrom === to - 1) addTarget(pieceFrom - 1, pieceFrom + 1, `edge ${column} ${k}`);
@@ -605,9 +608,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 }
                 // The targets say where they are from the top of the lines of the row. The last line of the row is not moved there, so its targets start further up: styleLines makes that line one pixel tall and the others none, and a percent is of that height. The lines between the first and the last are tied to the pictures of the row (--at, --ab). They are in place while the mouse is on the row or a button of it is down, and while the row holds a cursor, whose place VS Code measures in its line: styleLines says how.
                 const places = `--t: calc(var(--tt) - 100% * var(--n));${writeLimits(mergeBuckets(bucketPlaces))}${isTight ? ` .view-line:has(&) { ${writeLimits(mergeBuckets(tails))} }` : ''}`;
-                // Where the text can end right in front of the last pipe, a click behind the text would go to the place behind the pipe if that were closer. So that one stays far to the left then (--tight).
-                const hasTightEnd = /[^ \t]\|[ \t]*$/.test(row === 0 ? lines[0] : text.slice(from, to));
-                const lineStyle = `.view-line:has(&) {${hasTightEnd ? ' --tight: 0px;' : ''} --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')};${cells.some((content) => content?.hasEnd) ? ' --place: fixed;' : ''} }
+                const lineStyle = `.view-line:has(&) { --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')};${cells.some((content) => content?.hasEnd) ? ' --place: fixed;' : ''} }
                     .view-lines:has(> .view-line:hover > span > &) .view-line:has(> span > &) { --place: fixed; --hovered: block; }
                     ${row > 0 && row === table.rows.length - 1 ? `.view-lines:has(> .view-line:hover > span > &) .view-line:has(> span > <row ${id} ${row - 1}>) { --hovered: block; }` : ''}`;
                 return { places, lineStyle, carets: carets.length > 0 && narrowest ? { fromTop: drawCarets('top'), fromBottom: drawCarets('bottom'), drag: writeLimits(mergeBuckets(openLines).map(({ limit, value }) => ({ limit, value: `${value} { visibility: hidden; transition-delay: 60ms; }` }))) } : undefined, targets };
@@ -784,8 +785,8 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
                 ${tooltip} > .monaco-hover:not(&) { transition: pointer-events 0s 0.1s allow-discrete; @starting-style { pointer-events: none; } }
                 .monaco-editor:has(${target}:is(.detected-link, .detected-link-active):not(${nameTarget('picture')}):hover) > ${tooltip}:not(&) { opacity: 0; pointer-events: none; transition: none; }`,
         };
-        // The place between two pieces, where the second one starts. The numbers are the ones of that piece.
-        case 'edge': return { source: `--next: calc(var(--l${first}) + 1px + (var(--pad) + mod(var(--v${first}-${second}), 4096) / 2) * 1ch);` };
+        // The place between two pieces, where the second one starts. The numbers are the ones of that piece. A cell without text has no pieces.
+        case 'edge': return { source: `--next: calc(var(--l${first}) + 1px + (var(--pad) + mod(var(--v${first}-${second}, 0), 4096) / 2) * 1ch);` };
         // The whole source of a piece, drawn or not. The numbers are its column and its place among the pieces of its cell. Its text is drawn from --x on.
         case 'piece': return { source: `--v: var(--v${first}-${second}); --w: var(--w${first}-${second}, 0); --l: var(--l${first}); --e: ${first === 0 ? '0px' : `var(--l${first})`}; --x: calc(var(--l) + 1px + (var(--pad) + mod(var(--v), 4096) / 2) * 1ch);` };
         // The first character of a hidden symbol. VS Code takes a click to the nearest place that it can measure, so the place in front of a symbol measures where the symbol is in the drawn text, and not where its source is laid out. The numbers are twice the columns in front of the symbol in its piece, and whether the symbol is one character long: the place behind such a symbol is one more that VS Code can measure, and the two must not measure the same, so the symbol is almost a pixel to the left.
@@ -811,10 +812,11 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         case 'next': return { source: '', rules: (target, nameTarget) => drawn(`.view-line > span > :is(${nameTarget('last')}, ${nameTarget(`cell ${first - 1}`)}):hover ~ ${target}:not(:empty):not(&) { left: -99999px; }`) };
         // The spaces at the end of a piece. Where the piece ends its line, they are not drawn and take no room.
         case 'gap': return { source: change(`max-width: calc((1 - ${isLast}) * 99999px); margin-left: calc((${isLast} - 1) * 1px); padding-left: calc((1 - ${isLast}) * 1px); overflow: hidden;`) };
-        // A cell without text, as a box over the whole cell. The number is its column. VS Code scrolls to the cursor in it, whose place is the one of the element behind the box. So that element is where the text would start, and takes no room.
+        // A cell without text, as a box over the whole cell. The number is its column. VS Code scrolls to the cursor in it, whose place is the one of the element behind the box. So that element is where the text would start, from a marker on, and takes no room.
         case 'cell': {
             const left = first === 0 ? '0px' : `var(--l${first})`;
-            return { rules: (target) => drawn(`.view-line > span > ${target} + *:not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
+            // A marker and the target for the whole row can stand between the two.
+            return { rules: (target) => drawn(`.view-line > span > :is(${target}, ${target} + :empty, ${target} + :empty + :empty) + :not(:empty):not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
         }
         default: throw new Error(`No click target is called ${kind}.`);
     }
@@ -854,7 +856,7 @@ export function styleColumnButton(): string {
 // The rules for both buttons. The button below a table, which adds a row, lies over the blank line there. In a blank line VS Code takes a click on anything that is in a line for a click on the blank line itself, so this button belongs to the element around all lines. It shows when the mouse comes from the table, whose rows give it a name from the picture of the last row (--button). With the mouse on the button it is on no line, so a change of the name that takes a day keeps it. A mouse that comes from below finds the blank line, where a click still puts the cursor. Both buttons are gone while something is dragged over them.
 export function styleButtons(column: string, row: string): string {
     return `.view-line > span > :is(${column}, ${row}):not(&) { font-size: var(--f) !important; }
-        .view-line > span > ${column}:not(&) { margin-left: var(--tight, var(--behind, 0px)); }
+        .view-line > span > ${column}:not(&) { position: absolute; left: var(--tail, var(--behind, auto)); }
         .view-line > span > ${row}:not(&) { position: absolute; left: var(--tail, auto); }
         .view-lines:not(&) ${column}:hover::after { background-color: ${mixShade(20)}; }
         .view-lines:active:not(&) ${column}:not(:hover)::after { display: none; }

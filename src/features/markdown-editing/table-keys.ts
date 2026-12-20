@@ -218,9 +218,9 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
                 if (target) target = { ...target, edits: undefined, isOwnStep: target.isOwnStep && !isDone };
                 continue;
             }
-            // VS Code undoes what is typed in one go together. Its own moves of the cursor end that, but setting the selections does not.
+            // VS Code undoes what is typed in one go together. Its own moves of the cursor end that, but setting the selections does not. This move does not scroll (2), because the place behind a link is far to the left until the row is drawn with the cursor in it.
             const { line, character } = toPosition(wanted.selections[0].active);
-            if (wanted.isOwnStep) void vscode.commands.executeCommand('_moveTo', { position: { lineNumber: line + 1, column: character + 1 } });
+            if (wanted.isOwnStep) void vscode.commands.executeCommand('_moveTo', { position: { lineNumber: line + 1, column: character + 1 }, revealType: 2 });
             placed = wanted.selections.map(({ anchor, active }) => new vscode.Selection(toPosition(anchor), toPosition(active)));
             editor.selections = placed;
             landings.push(...placed.map(({ start, end }) => ({ from: document.offsetAt(start), to: document.offsetAt(end) })));
@@ -393,10 +393,18 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const selection = editor?.selection;
         const place = editor && findCell(findDrawnTables(editor), editor.document.offsetAt(selection!.active));
         if (!place) return;
-        const { cells, to } = place.table.rows[place.row];
-        for (const position of [editor.document.positionAt(cells[place.column + 1]?.from ?? to), editor.document.positionAt(place.cell.from), selection!.active]) {
+        const { document } = editor;
+        const active = document.offsetAt(selection!.active);
+        const isInView = (offset: number) => editor.visibleRanges.some((range) => range.contains(document.positionAt(offset)));
+        // Only a place that stands for the button at the right edge is next to that edge, and only where a space is in front of the last pipe.
+        const [edge] = findButtons(document.getText(), place.table).forColumn.filter((offset, row) => {
+            const { to, room } = place.table.rows[row].cells.at(-1)!;
+            return to < room.to && isInView(offset);
+        }).sort((a, b) => Math.abs(a - active) - Math.abs(b - active));
+        for (const offset of [place.table.rows[place.row].cells[place.column + 1]?.from ?? edge ?? place.cell.to, place.cell.from, active]) {
             await new Promise((resolve) => setTimeout(resolve, 30));
             if (!editor.selection.isEqual(selection!)) return;
+            const position = document.positionAt(offset);
             editor.revealRange(new vscode.Range(position, position));
         }
     };
