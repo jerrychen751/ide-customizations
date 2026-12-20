@@ -106,7 +106,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
         const firstLine = text.lastIndexOf('\n', table.rows[0].from - 1) + 1;
         const marks = selections.map(({ anchor, active }) => ({ active, from: Math.min(anchor, active), to: Math.max(anchor, active) })).filter(({ from, to }) => from <= table.to && to >= firstLine);
         // The colors and the formulas can arrive after the first drawing.
-        const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], id, overhang, metrics, metrics.findWrapColumn(minColumns), metrics.findWrapColumn(maxColumns), tokens.length, formulas?.definitions, columnsBefore, [...marks.map(({ active, from, to }) => [active, from, to]), ...cursors.filter(({ from, to }) => from <= table.to && to >= table.from).map(({ from, to }) => [from, to])].map((offsets) => offsets.map((offset) => Math.max(-1, Math.min(offset, table.to + 1) - table.from)))]);
+        const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], id, overhang, metrics, metrics.styleContainer('.view-lines'), metrics.findWrapColumn(minColumns), metrics.findWrapColumn(maxColumns), tokens.length, formulas?.definitions, columnsBefore, [...marks.map(({ active, from, to }) => [active, from, to]), ...cursors.filter(({ from, to }) => from <= table.to && to >= table.from).map(({ from, to }) => [from, to])].map((offsets) => offsets.map((offset) => Math.max(-1, Math.min(offset, table.to + 1) - table.from)))]);
         const known = cache.get(key);
         if (known) {
             // The tables that were used last are the last ones to go.

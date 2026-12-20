@@ -360,17 +360,24 @@ function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; w
     const wordWrapColumn = settings.get<number>('wordWrapColumn', 80);
     const wordWrap = settings.get<string>('wordWrap', 'on');
     const isWrapped = wordWrap !== 'off';
+    const scrollbarWidth = settings.get<number>('scrollbar.verticalScrollbarSize', 14);
+    const hasMinimap = settings.get<boolean>('minimap.enabled', false);
+    // Everything that scrolls is as wide as the text and the minimap together. Only VS Code's scroll bar at the bottom says how wide the text is, without the width of the other scroll bar. It stands in front of the text here, because the browser can only ask for the size of what comes before.
+    const styleWindow = (name: string) => (hasMinimap
+        ? `.editor-scrollable:has(${name}) > .scrollbar.horizontal:not(&) { position: relative !important; top: 100% !important; translate: 0 -100%; anchor-name: --text; }
+            .editor-scrollable:has(${name}) > .lines-content:not(&) { container-type: inline-size; box-sizing: content-box; width: calc(anchor-size(--text width) + ${scrollbarWidth}px) !important; padding-right: 100000px; }`
+        : `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }`);
     const metrics: EditorMetrics = {
         fontFamily: settings.get<string>('fontFamily', 'monospace'),
         fontSize,
         lineHeight,
         tabSize: settings.get<number>('tabSize', 4),
         // VS Code leaves two pixels free beside the scroll bar.
-        rightMargin: settings.get<number>('scrollbar.verticalScrollbarSize', 14) + 2,
+        rightMargin: scrollbarWidth + 2,
         findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
         // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
         // What is in a line asks the line for the width. An older browser engine keeps the answer to every rule for as long as the element that it asked is there, so with the layer alone every key would take longer than the one before.
-        styleContainer: (layer, name = '&') => `${isWrapped ? `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }` : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }${layer === '.view-lines' ? ` .view-lines:has(${name}) > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; }` : ''}`,
+        styleContainer: (layer, name = '&') => `${isWrapped ? styleWindow(name) : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }${layer === '.view-lines' ? ` .view-lines:has(${name}) > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; }` : ''}`,
         // VS Code draws a cursor of no width as two pixels.
         cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
         cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
