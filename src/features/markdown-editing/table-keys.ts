@@ -89,7 +89,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     // Texts of a file that came about by a change that a second one set right. Undo and Redo do not stop at them.
     let halves: { document: vscode.TextDocument; texts: string[] } | undefined;
     // What was last copied or cut from several cells, cell by cell.
-    let copied: { text: string; cells: CopiedCell[] } | undefined;
+    // A paste right after rows were cut puts them back where they were, which is below the cursor for the last rows of a table.
+    let copied: { text: string; cells: CopiedCell[]; isRows: boolean; cutAt?: { text: string; active: number; isBelow: boolean } } | undefined;
     // The version of a file that came about by Redo.
     let redone: { document: vscode.TextDocument; version: number } | undefined;
     // Whether Cursor Undo is on its way through the places where the cursor was.
@@ -563,7 +564,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const [first, last] = [cells[0], cells.at(-1)!];
         const isRows = first.isWhole && first.column === 0 && last.isWhole && last.column === table.rows[last.row].cells.length - 1;
         const span = isRows ? { from: Math.min(from, table.rows[first.row].from), to: Math.max(to, table.rows[last.row].to) } : { from, to };
-        copied = { text: text.slice(span.from, span.to), cells };
+        copied = { text: text.slice(span.from, span.to), cells, isRows };
         return span.from < from || span.to > to;
     };
 
@@ -576,7 +577,18 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         if (!editor || !selections?.some(({ isSpanning }) => isSpanning)) return vscode.commands.executeCommand('editor.action.clipboardCutAction');
         const isDone = readCopied();
         await vscode.env.clipboard.writeText(isDone ? copied!.text : editor.selections.map((selection) => editor.document.getText(selection)).join(editor.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n'));
-        await perform((text, held, tables) => ({ ...planText(text, held, tables, () => ''), isOwnStep: true }));
+        await perform((text, held, tables) => {
+            const table = copied?.isRows ? findCell(tables, held[0].from)?.table : undefined;
+            const rows = { from: copied?.cells[0].row ?? 0, to: copied?.cells.at(-1)!.row ?? 0 };
+            // Only the text of the header goes, unless the whole table does.
+            if (!table || (rows.from === 0 && rows.to < table.rows.length - 1)) return { ...planText(text, held, tables, () => ''), isOwnStep: true };
+            // The cursor goes to the row below, where a paste brings the rows back to their place.
+            const plan = planRemoval(text, table, rows);
+            const below = table.rows[rows.to + 1]?.cells[0]?.from;
+            const active = below === undefined ? plan.selections[0].active : below - (plan.edits[0].to - plan.edits[0].from);
+            copied!.cutAt = { text: applyEdits(text, plan.edits), active, isBelow: below === undefined };
+            return { ...plan, selections: [{ anchor: active, active }], isOwnStep: true };
+        });
     };
 
     const paste = async () => {
@@ -592,7 +604,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
 
     // What comes from a table goes into the cells, and anything else into one cell. A line break or a pipe would break the row apart there.
     const planPaste = (text: string, selections: CellSelection[], tables: Table[], pasted: string): Plan => {
-        const plan = selections.length === 1 && selections[0].activePlace ? (copied?.text === pasted ? undefined : planRows(text, selections[0], pasted)) ?? planCells(text, tables, selections[0], pasted) : undefined;
+        const plan = selections.length === 1 && selections[0].activePlace ? (copied?.text === pasted && !copied.isRows ? undefined : planRows(text, selections[0], pasted)) ?? planCells(text, tables, selections[0], pasted) : undefined;
         if (plan) return plan;
         // As many lines as there are cursors go one to each.
         const lines = pasted.replace(/\r?\n$/, '').split(/\r?\n/);
@@ -606,14 +618,18 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const { table, row } = activePlace;
         const lines = readRows(table, pasted);
         if (!lines) return undefined;
-        const { from: start, to: end, cells } = table.rows[row];
+        const { from: start, to: end } = table.rows[row];
+        const cutAt = copied?.text === pasted && copied.cutAt?.active === active && copied.cutAt.text === text ? copied.cutAt : undefined;
+        const hasNoText = (other: Table['rows'][number]) => other.cells.every((cell) => cell.from === cell.to);
+        const isEmpty = !cutAt && hasNoText(table.rows[row]);
+        // Rows that were copied fill as many empty ones, so a header that was cut can come back.
+        if (isEmpty && copied?.text === pasted && row + lines.length <= table.rows.length && table.rows.slice(row, row + lines.length).every(hasNoText)) return undefined;
         const missing = Math.max(...lines.map((line) => splitRow(line).length)) - table.alignments.length;
         const added = missing > 0 ? widenHeader(text, table, Array.from({ length: missing }, () => '')) : [];
         const lineStart = text.lastIndexOf('\n', start - 1) + 1;
         const prefix = readPrefix(text.slice(lineStart, start + 1));
         const rows = lines.map((line) => `${prefix}${text[start] === '|' && !line.startsWith('|') ? '| ' : ''}${line}`).join(findLineEnd(text));
-        if (row === 0) return { edits: [...added, { from: end, to: end, text: `${findLineEnd(text)}${rows}` }], selections: [{ anchor: active, active }] };
-        const isEmpty = cells.every((cell) => cell.from === cell.to);
+        if (row === 0 || cutAt?.isBelow) return { edits: [...added, { from: end, to: end, text: `${findLineEnd(text)}${rows}` }], selections: [{ anchor: active, active }] };
         const shifted = added.reduce((sum, edit) => sum + edit.text.length, isEmpty ? lineStart + rows.length : active + rows.length + findLineEnd(text).length);
         return { edits: [...added, { from: lineStart, to: isEmpty ? end : lineStart, text: isEmpty ? rows : `${rows}${findLineEnd(text)}` }], selections: [{ anchor: shifted, active: shifted }] };
     };
@@ -628,7 +644,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             const isPiped = hasOuterPipe(line);
             return line.includes('|') && (splitRow(line).length === alignments.length ? isPiped || (isBare && pasted.endsWith('\n') && !line.includes('\t')) : isPiped && /[^\s>|]/.test(line) && (pasted.endsWith('\n') || lines.length > 1));
         };
-        if (!lines.every(isMeant)) return undefined;
+        if (copied?.text !== pasted && !lines.every(isMeant)) return undefined;
         // The line of dashes of a whole table stays out.
         return lines.filter((line, i) => i !== 1 || !isDashes(line)).map((line) => line.slice(readPrefix(line).length).trimEnd());
     };
