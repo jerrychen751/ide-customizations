@@ -199,7 +199,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     for (const plans of [[0, 1], [2], [3], [4]]) {
                         for (const closest of [undefined, CLOSEST_LINES]) {
                             for (const read of isAtRest ? [readPlan] : [readPlan, readPlanNow]) {
-                                for (const i of read === readPlanNow ? plans.filter((i) => i > 0) : plans) {
+                                for (const i of read === readPlan ? plans : plans.filter((plan) => plan > 0)) {
                                     const layout = layoutTable(read(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
                                     if (layout) return layout;
                                 }
