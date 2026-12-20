@@ -3,7 +3,7 @@ import type { Formula, FormulaRenderer } from './formula.ts';
 import type { CodeToken } from './highlighter.ts';
 import type { LocatedImage } from './images.ts';
 import { type CodeBlock, type HeadingKind, listTables, type Markup, type MarkupKind, type Span, type Table } from './markup.ts';
-import { HEADING_SIZES, injectCss, MUTED } from './styles.ts';
+import { HEADING_SIZES, injectCss, MUTED, writeWidthLimit } from './styles.ts';
 import { findButtons } from './table-cursor.ts';
 import { countColumns, countSourceLines, createSourceBreaker, measureCharacter } from './table-layout.ts';
 import { type ColumnWidths, type DrawnRow, type DrawnTable, type EditorMetrics, PART_SIZE, type Selection, styleHoveredTable, styleRowPicture, type TableRenderer } from './table.ts';
@@ -478,7 +478,7 @@ function writeByWidth(widest: number, rightMargin: number, write: (columns: numb
         if (css !== stretches.at(-1)?.css) stretches.push({ columns, css });
     }
     return stretches.map(({ columns, css }, i) => {
-        const limits = [i > 0 && `(width >= calc(${columns}ch + ${rightMargin}px))`, i + 1 < stretches.length && `(width < calc(${stretches[i + 1]?.columns}ch + ${rightMargin}px))`].filter(Boolean);
+        const limits = [i > 0 && `(width >= ${writeWidthLimit(columns, `+ ${rightMargin}px`)})`, i + 1 < stretches.length && `(width < ${writeWidthLimit(stretches[i + 1]?.columns, `+ ${rightMargin}px`)})`].filter(Boolean);
         return !css || limits.length === 0 ? css : `@container ${limits.join(' and ')} { ${css} }`;
     }).filter(Boolean).join(' ');
 }

@@ -6,6 +6,11 @@ export function injectCss(css: string): { textDecoration: string } {
     return { textDecoration: `; ${css}` };
 }
 
+// The narrowest width with room for so many columns, beside what else (margins) takes of it. VS Code takes the width of a letter from 256 of them, as a whole number of pixels, which is a little off from 1ch. The text has a whole number of pixels too, so a limit half a pixel below such a number is the same one to VS Code, to the browser and to the page in a picture.
+export function writeWidthLimit(columns: number, margins: string): string {
+    return `calc(round(up, ${columns / 256} * round(256ch, 1px), 1px) - 0.5px ${margins})`;
+}
+
 // While macOS reports an app that reads the screen, VS Code leaves out every decoration that uses its own options for bold and italic, even with screen reader support turned off in the settings.
 export function styleFont({ isBold, isItalic }: { isBold?: boolean; isItalic?: boolean }): { textDecoration?: string } {
     return isBold || isItalic ? injectCss(`${isBold ? 'font-weight: bold;' : ''} ${isItalic ? 'font-style: italic;' : ''}`) : {};

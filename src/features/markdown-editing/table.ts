@@ -2,6 +2,7 @@ import { formatInlineFormula, growToSymbols } from './draw.ts';
 import type { FormulaRenderer } from './formula.ts';
 import type { CodeHighlighter, CodeToken } from './highlighter.ts';
 import type { Span, Table, TableCell } from './markup.ts';
+import { writeWidthLimit } from './styles.ts';
 import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, LONGEST_WHOLE_WORD, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, weighCutWords, widenColumns } from './table-layout.ts';
 
 export interface EditorMetrics {
@@ -296,8 +297,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 buckets.push({ columns, planned, isWide, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
             }
             // The widths of the editor that a bucket is for, as the page in the picture sees them and as the lines of the editor do.
-            const limitPage = (first: number, last = first) => [first > 0 && `(width >= ${buckets[first].columns - indent}ch)`, last + 1 < buckets.length && `(width < ${buckets[last + 1].columns - indent}ch)`].filter(Boolean).join(' and ') || '(width >= 0px)';
-            const limitEditor = (first: number, last: number) => [first > 0 && `(width >= calc(${buckets[first].columns}ch + ${rightMargin}px))`, last + 1 < buckets.length && `(width < calc(${buckets[last + 1].columns}ch + ${rightMargin}px))`].filter(Boolean).join(' and ') || '(width >= 0px)';
+            const limitWidth = (first: number, last: number, margins: string) => [first > 0 && `(width >= ${writeWidthLimit(buckets[first].columns, margins)})`, last + 1 < buckets.length && `(width < ${writeWidthLimit(buckets[last + 1].columns, margins)})`].filter(Boolean).join(' and ') || '(width >= 0px)';
+            const limitPage = (first: number, last: number) => limitWidth(first, last, `- ${indent}ch`);
+            const limitEditor = (first: number, last: number) => limitWidth(first, last, `+ ${rightMargin}px`);
             // The buckets next to each other that have the same value, as one stretch of widths each.
             const mergeBuckets = (values: (string | undefined)[], limit = limitEditor) => values.flatMap((value, first) => {
                 if (value === undefined || values[first - 1] === value) return [];
