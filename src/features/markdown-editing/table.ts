@@ -669,6 +669,7 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
     // The rules apply only where the row is drawn, which the row says in --d. A rule that changes a stretch of text names its line too, so that it counts for more than the rule for all text.
     const drawn = (css: string) => `@container style(--d: block) { ${css} }`;
     const change = (css: string) => drawn(`.view-line > span > &:not(:empty) { ${css} }`);
+    const tooltip = '.overflowingContentWidgets > [widgetid="editor.contrib.resizableContentHoverWidget"]';
     switch (kind) {
         // A stretch of drawn source. It is a box of its own on the line of text of its piece, one pixel larger than the text to the left and at the bottom: a point on the edge between two boxes would hit neither as text. The mouse on it puts it in front of its neighbors.
         case 'text': return {
@@ -694,7 +695,11 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
                 &:hover { z-index: 3; }
             }`),
             // The first stretch of a piece that starts its line reaches to the left edge of the cell. The target for the whole row can be between the two.
-            rules: (target, nameTarget) => drawn(`:is(${nameTarget('marker 0')}, ${nameTarget('marker 0')} + :empty) + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`),
+            // VS Code puts its tooltip for a link next to the source of the link, which can be right over the drawn link, where it takes the clicks. So none shows in a table, also in the moment after the mouse leaves the link, when VS Code still keeps it. One that just appeared lets the mouse through, until the browser has looked again at what is under the mouse.
+            rules: (target, nameTarget) => `${drawn(`:is(${nameTarget('marker 0')}, ${nameTarget('marker 0')} + :empty) + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`)}
+                ${tooltip}:not(&) { transition: opacity 0s 0.5s, pointer-events 0s 0.5s allow-discrete; }
+                ${tooltip} > .monaco-hover:not(&) { transition: pointer-events 0s 0.1s allow-discrete; @starting-style { pointer-events: none; } }
+                .monaco-editor:has(${target}:is(.detected-link, .detected-link-active):hover) > ${tooltip}:not(&) { opacity: 0; pointer-events: none; transition: none; }`,
         };
         // The place between two pieces, where the second one starts. The numbers are the ones of that piece.
         case 'edge': return { source: `--next: calc(var(--l${first}) + 1px + (var(--pad) + mod(var(--v${first}-${second}), 4096) / 2) * 1ch);` };
