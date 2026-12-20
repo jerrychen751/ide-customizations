@@ -40,6 +40,8 @@ interface Plan {
     selections: Ends[];
     // Whether Undo stops in front of the change.
     isOwnStep?: boolean;
+    // What the next Backspace goes on with.
+    deleted?: { rows?: Span; isNewRow?: boolean };
 }
 
 // Where the end of a selection is while the mouse drags it outside of the window, to the left or the right of a table, and how many rows further down than the lines of VS Code say.
@@ -188,7 +190,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         return plan !== undefined;
     };
 
-    const aimAt = (editor: vscode.TextEditor, text: string, tables: Table[], { edits, selections, isOwnStep = false }: Plan) => {
+    const aimAt = (editor: vscode.TextEditor, text: string, tables: Table[], { edits, selections, isOwnStep = false, deleted }: Plan) => {
         const added = edits.length > 0 ? separateTables(text, tables, edits) : [];
         const move = (offset: number) => added.reduce((sum, { from, text: { length }, isAboveCursor }) => (from < offset || (from === offset && isAboveCursor) ? sum + length : sum), offset);
         if (!target) landings = editor.selections.map(({ start, end }) => ({ from: editor.document.offsetAt(start), to: editor.document.offsetAt(end) }));
@@ -199,6 +201,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             edits: target || added.length > 0 || text !== editor.document.getText() ? undefined : edits.filter(({ from, to, text: written }) => text.slice(from, to) !== written),
             isOwnStep: isOwnStep || Boolean(target?.isOwnStep),
         };
+        lastDelete = deleted && { text: target.text, active: target.selections[0].active, ...deleted };
         return (arrival ??= reachTarget(editor).finally(() => {
             [target, arrival, sent, placed] = [undefined, undefined, undefined, []];
             refresh();
@@ -321,7 +324,6 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
                 return isForward ? below && below + readPrefix(text.slice(below)).length || undefined : top > 0 ? text.slice(0, top).replace(/\r?\n$/, '').length : undefined;
             });
             goals = undefined;
-            lastDelete = undefined;
             // A table at the very start or end of the file has no line to leave to, so Up and Down make one.
             if (places.length === 1 && places[0] === undefined && isVertical && !isSelecting) {
                 const lineEnd = findLineEnd(text);
@@ -370,7 +372,6 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const isDone = await perform((text, selections, tables) => {
             // With one cursor in a table and another one outside, only the one that the key means something for does it.
             if (to === 'below' && selections.some(({ activePlace }) => !activePlace)) return { ...planText(text, selections, tables, ({ activePlace }) => (activePlace ? undefined : findLineEnd(text))), isOwnStep: true };
-            lastDelete = undefined;
             const places = selections.map(({ active, activePlace }) => {
                 if (!activePlace) return active;
                 if (to === 'below') return stepRow(text, activePlace, { column: activePlace.column, distance: Infinity }, true);
@@ -440,8 +441,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         });
         const [{ activePlace: first }] = selections;
         const above = selections.length === 1 && first ? findRow(first)?.above : undefined;
-        lastDelete = above === undefined ? undefined : { text: applyEdits(text, plan.edits), active: plan.selections[0].active, rows: { from: above + 1, to: above + 1 }, isNewRow: true };
-        return { ...plan, isOwnStep: true };
+        return { ...plan, isOwnStep: true, deleted: above === undefined ? undefined : { rows: { from: above + 1, to: above + 1 }, isNewRow: true } };
     };
 
     // Whether the mouse is on a button at the edge of a table, which adds a column or a row. VS Code does not tell when a button of the mouse is up, and takes every move of the mouse until then as a drag from the cursor. So the new cell comes a moment later, and the cursor stays in it when a drag still follows.
@@ -676,7 +676,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
                 const isEmpty = !isForward && activePlace && activePlace.row > 0 && activePlace.column === 0 && start === end && active <= activePlace.cell.from && isBlank(table.rows[activePlace.row]);
                 const rows = run?.isNewRow && isForward ? undefined : run?.rows ?? (isEmpty ? { from: activePlace.row, to: activePlace.row } : undefined);
                 if (rows && activePlace) plan = planRemoval(text, table, rows, activePlace.column);
-                else if (isSpanning) {
+                else if (isSpanning && (!anchorPlace || !activePlace || anchorPlace.table === activePlace.table)) {
                     const covered = table.rows.flatMap(({ cells }, index) => (cells.length > 0 && start <= cells[0].from && end >= cells.at(-1)!.to ? [index] : []));
                     const body = covered.length === table.rows.length ? covered : covered.filter((index) => index > 0);
                     if (body.length > 0) emptied = { from: body[0], to: body.at(-1)! };
@@ -691,9 +691,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
                 const reach = from < last ? last : to === 'start' ? span.from : to === 'end' ? span.to : span.from === span.to ? from : stepInText(text, span, from, isForward, to.startsWith('word'));
                 return fitEdit(text, tables, { from: Math.min(from, reach), to: Math.max(from, reach), text: '' });
             });
-            lastDelete = { text: applyEdits(text, plan.edits), active: plan.selections[0].active, rows: emptied };
             // Undo brings back a new row that was taken away again.
-            return { ...plan, isOwnStep: !run || Boolean(run.isNewRow) };
+            return { ...plan, isOwnStep: !run || Boolean(run.isNewRow), deleted: { rows: emptied } };
         });
         if (!isDone) await vscode.commands.executeCommand({ left: 'deleteLeft', right: 'deleteRight', wordLeft: 'deleteWordLeft', wordRight: 'deleteWordRight', start: 'deleteAllLeft', end: 'deleteAllRight' }[to]);
     };
