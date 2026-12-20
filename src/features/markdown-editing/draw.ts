@@ -369,7 +369,8 @@ function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; w
         rightMargin: settings.get<number>('scrollbar.verticalScrollbarSize', 14) + 2,
         findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
         // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
-        styleContainer: (layer, name = '&') => `${isWrapped ? `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }` : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }`,
+        // What is in a line asks the line for the width. An older browser engine keeps the answer to every rule for as long as the element that it asked is there, so with the layer alone every key would take longer than the one before.
+        styleContainer: (layer, name = '&') => `${isWrapped ? `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }` : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }${layer === '.view-lines' ? ` .view-lines:has(${name}) > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; }` : ''}`,
         // VS Code draws a cursor of no width as two pixels.
         cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
         cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
