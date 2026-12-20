@@ -66,7 +66,7 @@ export interface DrawnTable {
 }
 
 // How thick the buttons at the edges of a table are, in pixels.
-const BUTTON_SIZE = 12;
+const BUTTON_SIZE = 11;
 
 // The rows that share a picture. The browser makes a picture anew when anything in it changes, and that takes about as long for one row as for many.
 export const PART_SIZE = 20;
@@ -202,7 +202,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const prefix = text.slice(firstLine, table.rows[0].from);
             const indent = countColumns(prefix, tabSize);
             // What is next to the columns in an editor of so many columns: the text in front of the table, and the button behind it that adds a column.
-            const buttonColumns = Math.ceil((BUTTON_SIZE + 2) / (fontSize * 0.6));
+            const buttonColumns = Math.ceil(BUTTON_SIZE / (fontSize * 0.6));
             const findRoom = (columns: number) => columns - indent - buttonColumns;
             const keepLayout = (counts: number[], columns: number, before: ColumnWidths, closest?: number) => {
                 const isKeeping = findRoom(columns) >= countFrameColumns(alignments.length, before.padding, fontSize) + before.widths.reduce((sum, width) => sum + width, 0) && before.widths.length === alignments.length && before.widths.every((width, column) => width >= longestWords[column] || (before.longestWords[column] >= longestWords[column] && width >= wholeWords[column]));
@@ -288,7 +288,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const writeLimits = (stretches: { limit: string; value: string }[]) => stretches.map(({ limit, value }) => ` @container ${limit} { ${value} }`).join('');
             const writeRight = ({ widths, padding }: TableLayout) => `${indent + widths.reduce((sum, width) => sum + width + padding, 0)}ch + ${widths.length + 1}px`;
             // How wide the lines and the pictures of a table are that is wider than the editor, with its button and what the editor keeps free behind a line.
-            const writeWidth = (layout: TableLayout) => `calc(${writeRight(layout)} + ${BUTTON_SIZE + 2 + rightMargin}px)`;
+            const writeWidth = (layout: TableLayout) => `calc(${writeRight(layout)} + ${BUTTON_SIZE + rightMargin}px)`;
             // The page in a picture sees the width of the editor only where the table fits into it. A wider table has a wider picture, which tells the page its bucket by its height instead: it is taller by 8 pixels for each bucket.
             const growPicture = ({ layout, isWide }: Bucket, bucket: number) => (isWide ? `--wide: ${writeWidth(layout!)}; --taller: ${8 * (bucket + 1)}px;` : '');
             const writePage = (rules: (string | undefined)[], height: number) => {
@@ -303,7 +303,10 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             // VS Code scrolls sideways as far as its widest line reaches. The text in a line is as wide as the line with its padding, and the rules that ask the line for its width see it without.
             const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout, isWide }) => (layout ? `--d: block; --i: inline;${isWide ? ` box-sizing: content-box; padding-right: calc(${writeWidth(layout)} - 100cqw);` : ''}` : undefined))));
             const half = Math.floor(lineHeight / 2);
-            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px;${linePlaces} }`;
+            // Where the table starts and ends, also while a part of its first or last row is out of view.
+            const readEdge = (row: number, side: string) => `anchor(${nameAnchor(id, row, 'top')} ${side}, anchor(${nameAnchor(id, row, 'bottom')} ${side}, -99999px))`;
+            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --left: ${indent}ch; --name: --markdown-table-${id}-button; --start: ${readEdge(0, 'top')}; --end: ${readEdge(table.rows.length - 1, 'bottom')};${linePlaces} }
+                .view-lines:has(> .view-line:hover > span > &)::after { --button: --markdown-table-${id}-button; }`;
 
             // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
             const isClose = (textHeight: number) => textHeight < 1.2 * fontSize;
@@ -468,8 +471,8 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const top = ends[row] * lineHeight - height;
                     const textTop = findTextTop(layout, row);
                     const rowTop = layout.tops[row] - top;
-                    // What a click target needs to find its place: how many pixels the lines of the row reach above the last of them, where the row is below their top, where each column starts, and where each piece is. The browser checks every element of the row against every rule of the row, so each width has one rule for all of these.
-                    bucketPlaces[i] = `--n: ${height - lineHeight}; --tt: ${rowTop}px; --g: ${layout.heights[row]}px; --y: ${textTop}px; --h: ${layout.lineHeight}px; ${places}`;
+                    // What a click target needs to find its place: how many pixels the lines of the row reach above the last of them, where the row is below their top, where each column starts, where the last one ends, and where each piece is. The browser checks every element of the row against every rule of the row, so each width has one rule for all of these.
+                    bucketPlaces[i] = `--r: calc(${writeRight(layout)}); --n: ${height - lineHeight}; --tt: ${rowTop}px; --g: ${layout.heights[row]}px; --y: ${textTop}px; --h: ${layout.lineHeight}px; ${places}`;
                     caretSpots[i] = carets.map(({ column, slot }) => {
                         const line = findLine(column, slot);
                         const { start, end, shift } = measureLine(column, line);
@@ -576,8 +579,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 }
                 // The targets say where they are from the top of the lines of the row. The last line of the row is not moved there, so its targets start further up: styleLines makes that line one pixel tall and the others none, and a percent is of that height. The lines between the first and the last are tied to the pictures of the row (--at, --ab). They are in place while the mouse is on the row or a button of it is down, and while the row holds a cursor, whose place VS Code measures in its line: styleLines says how.
                 const places = `--t: calc(var(--tt) - 100% * var(--n));${writeLimits(mergeBuckets(bucketPlaces))}`;
-                const lineStyle = `.view-line:has(&) { --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')};${cells.some((content) => content?.hasEnd) ? ' --place: fixed;' : ''} }
-                    .view-lines:is(:active, :has(> .view-line:hover > span > &)) .view-line:has(> span > &) { --place: fixed; }`;
+                const lineStyle = `.view-line:has(&) { --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')};${cells.some((content) => content?.hasEnd) ? ' --place: fixed;' : ''}${row === table.rows.length - 1 ? ' --cells: block;' : ''} }
+                    .view-lines:has(> .view-line:hover > span > &) .view-line:has(> span > &) { --place: fixed; --hovered: block; }
+                    ${row > 0 && row === table.rows.length - 1 ? `.view-lines:has(> .view-line:hover > span > &) .view-line:has(> span > <row ${id} ${row - 1}>) { --hovered: block; }` : ''}`;
                 return { places, lineStyle, carets: carets.length > 0 && narrowest ? { fromTop: drawCarets('top'), fromBottom: drawCarets('bottom'), drag: writeLimits(mergeBuckets(openLines).map(({ limit, value }) => ({ limit, value: `${value} { visibility: hidden; transition-delay: 60ms; }` }))) } : undefined, targets };
             };
             return { source, columns: columnsNow, drawRow, drawPart };
@@ -792,6 +796,11 @@ export function styleRowTarget(): string {
     return 'display: var(--d, none); position: absolute; left: 0; top: var(--t); width: 100%; height: var(--g); z-index: 1; pointer-events: auto;';
 }
 
+// A box over the cells of a row, which the buttons at the edges of the table are tied to. Only the row that the mouse is on and the last one need it.
+export function styleRowCells(): string {
+    return 'display: var(--hovered, var(--cells, none)); position: absolute; left: var(--left); top: var(--t); width: calc(var(--r) - var(--left)); height: var(--g); font-size: var(--f); visibility: hidden; anchor-name: --markdown-cells;';
+}
+
 // The rules for the lines of the editor that hold a part of a drawn row, which name the targets for whole rows at the start and at the end of a row. The click targets of a row say where they are from the top of the lines of the row. A line has no height and its text no size, so that only the targets take room in it. Only the targets take clicks, and they are in front of the lines of the editor that they reach over. VS Code takes a click to the right of the end of a line as a click on that end, and a line wider than the editor would make the editor scroll sideways, so the line is as wide as the editor, or as the table where that is wider.
 // The first and the last line of a row stay where they are. No rule can say how far below the first line a line in between is, so such a line is tied to the pictures of the row (--at, --ab), which come before every line in the page: the browser ties a line only to what comes before it, and VS Code adds the lines that scroll into view behind all others. The picture of the first line puts such a line at the top of the lines of the row. Where the first line is out of view, the picture of the last line puts it on the last line. The last line and the lines on it are one pixel tall, by which their targets know to start further up. The browser lays a line that is tied this way out again whenever anything in the editor changes, so it is tied only while the row asks for it (--place), and far above the editor otherwise. It keeps its place from left to right there, because VS Code measures where each line starts when it draws the line, and remembers that.
 // The targets in the cells are in front of the targets for whole rows. A line in between is in front as a whole, and in front of its neighbors while the mouse is on a target in it. During a drag a target for a whole row would pull the selection to its end of the row, so only the one that the mouse went down on stays.
@@ -809,8 +818,41 @@ export function styleLines(rowStart: string, rowEnd: string): string {
             .view-line:not(&)::before { content: ''; position: absolute; left: 0; top: var(--m); width: 100%; height: 1px; z-index: 4; pointer-events: auto; transition: visibility 0s 1ms; }
             .view-line:active:not(:has(:active)):not(&)::before { visibility: hidden; transition-delay: 0s !important; }
         }
+        .view-lines:active > .view-line:not(&) { --place: fixed; }
         .view-lines:active:not(&) span${edge}:not(:hover)::after { display: none; }`;
 }
+
+// The CSS of the button at the right edge of a table, which adds a column. The row that the mouse is on shows it for the whole table. The end of the last row stands for the other button, so for that row the one above it does.
+export function styleColumnButton(): string {
+    return `display: var(--hovered, none); position: fixed; left: anchor(--markdown-cells right); top: var(--start); bottom: var(--end); width: ${BUTTON_SIZE}px; ${paintButton('y')}`;
+}
+
+// The CSS for the button below a table, which adds a row and lies over the blank line there. In a blank line VS Code takes a click on anything that is in a line for a click on the blank line itself. So the button belongs to the element around all lines, and the last row only holds a box that says where the button is (after). For a click on that element, VS Code looks for the cursor in the middle of the line that the mouse is on. While the button is down, a box one pixel tall is there, which belongs to the end of the last row (before).
+export function styleRowButton(): { before: string; after: string } {
+    return {
+        before: 'display: none; position: absolute; left: 0; top: calc(anchor(--markdown-cells bottom) + var(--m)); width: 100%; height: 1px; z-index: 5; pointer-events: auto;',
+        after: 'display: var(--d, none); position: absolute; left: anchor(--markdown-cells left); top: anchor(--markdown-cells bottom); width: anchor-size(--markdown-cells width); height: calc(var(--m) - 1px); visibility: hidden; anchor-name: var(--name);',
+    };
+}
+
+// The rules for both buttons. The button for a row shows when the mouse comes from the table, whose rows give it the name of their box (--button). With the mouse on the button it is on no line, so a change of the name that takes a day keeps it. A mouse that comes from below finds the blank line, where a click still puts the cursor. Both buttons are gone while something is dragged over them.
+export function styleButtons(column: string, row: string): string {
+    const readButton = (side: string) => `${side}: anchor(var(--button, --none) ${side}, -99999px)`;
+    const readSize = (side: string) => `${side}: anchor-size(var(--button, --none) ${side}, 0px)`;
+    return `.view-lines:not(&) ${column}:hover::after { background-color: ${mixShade(20)}; }
+        .view-lines:active:not(&) ${column}:not(:hover)::after { display: none; }
+        .view-lines:hover:not(&)::after { content: ''; position: absolute; ${['left', 'top'].map(readButton).join('; ')}; ${['width', 'height'].map(readSize).join('; ')}; ${paintButton('x')} }
+        .view-lines:hover:not(:has(> .view-line:hover)):not(&)::after { background-color: ${mixShade(20)}; transition: --button 0s 99999s allow-discrete; }
+        .view-lines:active:not(:has(> .view-line:active)):not(&) ${row}::before { display: block; }
+        .view-lines:active:has(> .view-line:active):not(&)::after { display: none; }`;
+}
+
+const mixShade = (percent: number) => `color-mix(in srgb, var(--vscode-editor-foreground) ${percent}%, var(--vscode-editor-background))`;
+// A button has a plus in its middle, and one more at every 600 pixels, because it can be longer than the window.
+const paintButton = (axis: 'x' | 'y') => {
+    const strokes = [[7, 1], [1, 7]].map(([length, width]) => `linear-gradient(${axis === 'x' ? 90 : 0}deg, transparent calc(50% - ${length / 2}px), var(--vscode-editor-foreground) 0 calc(50% + ${length / 2}px), transparent 0) center / ${axis === 'x' ? `600px ${width}px` : `${width}px 600px`} repeat-${axis}`);
+    return `z-index: 5; pointer-events: auto; cursor: pointer; background: ${strokes.join()} ${mixShade(8)};`;
+};
 
 // Works out the answer for each number one time, when it is first asked for.
 function remember<Answer>(compute: (index: number) => Answer): (index: number) => Answer {

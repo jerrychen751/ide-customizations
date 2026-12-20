@@ -337,6 +337,16 @@ export function hasOuterPipe(line: string): boolean {
     return /^[\s>]*([-*+]\s+|\d+[.)]\s+)?\|/.test(line);
 }
 
+// The places that stand for the buttons of a table. A click on a button puts the cursor there, behind the last pipe of a line, where no other click does. So every row has to end with a pipe. The button for a new column stands for the ends of all rows but the last, and the button for a new row for the end of the last one, where the line below has to be blank. A header without rows has both, each behind one of its two lines.
+export function findButtons(text: string, { rows }: Table): { forColumn: number[]; forRow?: number } {
+    const { to } = rows.at(-1)!;
+    if (rows.some(({ cells }) => text[cells.at(-1)?.room.to ?? -1] !== '|')) return { forColumn: [] };
+    return {
+        forColumn: rows.length === 1 ? [rows[0].from + text.slice(rows[0].from).search(/[ \t]*\r?\n/)] : rows.slice(0, -1).map((row) => row.to),
+        forRow: /^[ \t]*\r?\n[ \t>]*(\r?\n|$)/.test(text.slice(to)) ? to : undefined,
+    };
+}
+
 // What is in front of the first pipe of a row, as in a quote or a list.
 export function readPrefix(line: string): string {
     return /^[ \t>]*/.exec(line)![0];

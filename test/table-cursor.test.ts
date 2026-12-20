@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { collectMarkup, listTables } from '../src/features/markdown-editing/markup.ts';
-import { applyEdits, coverText, findCell, findColumnGoal, findGoal, findHeldTable, findPadding, fitEdit, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readSheet, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from '../src/features/markdown-editing/table-cursor.ts';
+import { applyEdits, coverText, findButtons, findCell, findColumnGoal, findGoal, findHeldTable, findPadding, fitEdit, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readSheet, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from '../src/features/markdown-editing/table-cursor.ts';
 
 const text = '| a1 | bb1    |\n|----|--------|\n| a2 | **b2** |\n|  | b3 |';
 const table = collectMarkup(text).find(({ kind }) => kind === 'tableRow')!.table!;
@@ -172,6 +172,23 @@ test('changes a table without breaking it apart', () => {
     assert.equal(change(`${head}| c | «d |\n\nThe end.»\n\nMore.`, ''), `${head}| c | ^ |\n\n\nMore.`);
     // A row can be short, and a pipe at its end starts the next cell.
     assert.equal(change(`${head}| c«» |`, '|'), `${head}| c|^ |`);
+});
+
+test('puts the buttons of a table behind the last pipes of its lines', () => {
+    // Writes + at the places for a new column, and ^ at the place for a new row.
+    const markButtons = (source: string) => {
+        const { forColumn, forRow } = findButtons(source, listTables(collectMarkup(source))[0]);
+        return applyEdits(source, [...forColumn.map((from) => ({ from, to: from, text: '+' })), ...(forRow === undefined ? [] : [{ from: forRow, to: forRow, text: '^' }])]);
+    };
+    assert.equal(markButtons('| a | b |\n|---|---|\n| c | d |\n| e | f |\n\nx'), '| a | b |\n|---|---|+\n| c | d |+\n| e | f |^\n\nx');
+    assert.equal(markButtons('| a | b |\r\n|---|---|\r\n\r\nx'), '| a | b |+\r\n|---|---|^\r\n\r\nx');
+    assert.equal(markButtons('> | a |\n> |---|\n> | c |\n>\n> x'), '> | a |\n> |---|+\n> | c |^\n>\n> x');
+    assert.equal(markButtons('| a |  \n|---|  \n\nx'), '| a |+  \n|---|  ^\n\nx');
+    // With a row or a header without a pipe at its end, with text right below, and at the end of the file.
+    assert.equal(markButtons('| a | b\n|---|---|\n\nx'), '| a | b\n|---|---|\n\nx');
+    assert.equal(markButtons('| a | b |\n|---|---|\n| c | d\n| e | f |\n\nx'), '| a | b |\n|---|---|\n| c | d\n| e | f |\n\nx');
+    assert.equal(markButtons('| a |\n|---|\n| c |\n# x'), '| a |\n|---|+\n| c |\n# x');
+    assert.equal(markButtons('| a |\n|---|\n| c |'), '| a |\n|---|+\n| c |');
 });
 
 test('keeps a table apart from the text next to it', () => {

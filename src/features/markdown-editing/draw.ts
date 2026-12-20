@@ -4,6 +4,7 @@ import type { CodeToken } from './highlighter.ts';
 import type { LocatedImage } from './images.ts';
 import { type CodeBlock, type HeadingKind, listTables, type Markup, type MarkupKind, type Span, type Table } from './markup.ts';
 import { HEADING_SIZES, injectCss, MUTED } from './styles.ts';
+import { findButtons } from './table-cursor.ts';
 import { countColumns, countSourceLines, createSourceBreaker, measureCharacter } from './table-layout.ts';
 import { type ColumnWidths, type DrawnRow, type DrawnTable, type EditorMetrics, PART_SIZE, type Selection, styleRowPicture, type TableRenderer } from './table.ts';
 
@@ -36,6 +37,7 @@ export interface Drawing {
     rowsAtRest: Map<string, { text: string; drawn: DrawnRow; version: number; line: number }>;
     targets: Map<string, vscode.DecorationOptions[]>;
     rowTargets: { starts: vscode.DecorationOptions[]; ends: vscode.DecorationOptions[] };
+    buttons: { cells: vscode.DecorationOptions[]; columns: vscode.DecorationOptions[]; rows: vscode.DecorationOptions[] };
     // The rules for the lines of the editor, for a drag over them and for the formulas in them.
     lineRules: string[];
 }
@@ -57,7 +59,7 @@ const writtenCss = new Map<string, string[]>();
 
 // The lines are the ones to draw. Click targets are many, so only the tables on the lines near the ones in view get them. The symbols show around the settled selections, which lag behind the selections while the mouse moves the cursor. The tables to show as source are the ones that the user asked to see as they are written. While the user types, some of the last drawing stays, and the lines in view are drawn anew.
 export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage }: Renderers, sourceTables: Table[], folds: Span[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
-    const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, lineRules: [] };
+    const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, buttons: { cells: [], columns: [], rows: [] }, lineRules: [] };
     const toSpan = ({ from, to }: Span) => ({ from: document.offsetAt(new vscode.Position(from, 0)), to: document.offsetAt(document.lineAt(to).range.end) });
     const window = toSpan(lines);
     const targetWindow = toSpan(targetLines);
@@ -319,6 +321,16 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         // Where the formula is never at the end, only the box is there.
         const isOnlyTarget = atStart === '';
         addTo(drawing.markup, 'formula', { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(`${css} ${atStart}`) }, after: { contentText: '', ...injectCss(`${isOnlyTarget ? '' : css} ${atEnd}`) } } });
+    }
+    // Without word wrap, VS Code takes every click far to the right of a row for one at its end, which is the place of a button.
+    for (const table of isWrapped ? drawnTables.keys() : []) {
+        const { forColumn, forRow } = findButtons(text, table);
+        if (forColumn.length === 0) continue;
+        const toPlaces = (offsets: number[]) => offsets.filter((offset) => targetWindow.from <= offset && offset <= targetWindow.to).map((offset) => ({ range: toRange({ from: offset, to: offset }) }));
+        // The box that a button is tied to has to come before it in the page, also on the first line of a header without rows.
+        drawing.buttons.cells.push(...toPlaces([...forColumn, table.rows.at(-1)!.to].map((offset) => offset - 1)));
+        drawing.buttons.columns.push(...toPlaces(forColumn));
+        if (forRow !== undefined) drawing.buttons.rows.push(...toPlaces([forRow]));
     }
     // VS Code wraps a line by the width of its source, and many formulas are drawn wider than that. The formulas in such a line get smaller together until it fits. The large number keeps the text around them as it is. A rule for that text would be tried on every element of the editor, which makes typing slow.
     if (inlineFormulas.length > 0 && isWrapped) {

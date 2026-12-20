@@ -6,7 +6,7 @@ import { registerLinkText } from './links.ts';
 import { collectMarkup, type Markup, type MarkupKind, type Span } from './markup.ts';
 import { createMarkupTypes, injectCss, LINE_COLOR, styleFont } from './styles.ts';
 import { findFolds, registerTableKeys } from './table-keys.ts';
-import { createTableRenderer, PART_SIZE, type Selection, styleLines, styleRowTarget, styleTarget } from './table.ts';
+import { createTableRenderer, PART_SIZE, type Selection, styleButtons, styleColumnButton, styleLines, styleRowButton, styleRowCells, styleRowTarget, styleTarget } from './table.ts';
 
 interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 'hidden'> {
     version: number;
@@ -46,6 +46,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const rowStartType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
     const rowEndType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
     ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleLines(`.ced-${rowStartType.key}-4`, `.ced-${rowEndType.key}-4`))));
+    const rowCellsType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, before: { contentText: '', ...injectCss(styleRowCells()) } });
+    const columnButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleColumnButton()) } });
+    const rowButton = styleRowButton();
+    const rowButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, before: { contentText: '', ...injectCss(rowButton.before) }, after: { contentText: '', ...injectCss(rowButton.after) } });
+    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleButtons(`.ced-${columnButtonType.key}-4`, `.ced-${rowButtonType.key}-3`))));
     // Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
     const quoteLine = `.ced-${markupTypes.get('quoteLine')!.key}-1`;
     const quoteRow = `.view-line:not(:has(> span > .ced-${markupTypes.get('quoteStart')!.key}-1)) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
@@ -73,7 +78,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         return entry.markups;
     };
 
-    const applyDrawing = (editor: vscode.TextEditor, lines: Span, targetLines: Span, { markup, sized, tokens, backgrounds, tableSources, rowSources, rowPictures, carets, parts, columns, rowsAtRest, targets, rowTargets, lineRules, hidden }: Drawing) => {
+    const applyDrawing = (editor: vscode.TextEditor, lines: Span, targetLines: Span, { markup, sized, tokens, backgrounds, tableSources, rowSources, rowPictures, carets, parts, columns, rowsAtRest, targets, rowTargets, buttons, lineRules, hidden }: Drawing) => {
         const { version } = editor.document;
         const previous = drawn.get(editor);
         const keys: DrawnState['keys'] = new Map();
@@ -147,6 +152,9 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         for (const [key, options] of targets) apply(getTargetType(key), options);
         apply(rowStartType, rowTargets.starts);
         apply(rowEndType, rowTargets.ends);
+        apply(rowCellsType, buttons.cells);
+        apply(columnButtonType, buttons.columns);
+        apply(rowButtonType, buttons.rows);
         for (const [kind, type] of markupTypes) apply(type, markup.get(kind as MarkupKind) ?? []);
         for (const type of previous?.keys.keys() ?? []) if (!keys.has(type)) editor.setDecorations(type, []);
         drawn.set(editor, { version, lines, targetLines, folds: JSON.stringify(findFolds(editor)), keys, rules, partRules, edits: { version, lines: { from: Infinity, to: -1 }, movedFrom: Infinity }, parts, columns, hasFormulas: Boolean(renderers.findFormulaRenderer), rowsAtRest, hidden });
@@ -364,7 +372,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         clearImmediate(pendingDraw);
         clearTimeout(mouseTimer);
         clearTimeout(typingTimer);
-        vscode.Disposable.from(...listeners, ...markupTypes.values(), ...sizedTypes.values(), ...tokenTypes.values(), ...backgroundTypes.values(), ...rowTypes.values(), ...targetTypes.values(), rowStartType, rowEndType, ...ruleTypes, ...changingRuleTypes.values()).dispose();
+        vscode.Disposable.from(...listeners, ...markupTypes.values(), ...sizedTypes.values(), ...tokenTypes.values(), ...backgroundTypes.values(), ...rowTypes.values(), ...targetTypes.values(), rowStartType, rowEndType, rowCellsType, columnButtonType, rowButtonType, ...ruleTypes, ...changingRuleTypes.values()).dispose();
         highlighter?.dispose();
     });
 }

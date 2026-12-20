@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { collectMarkup, listTables, type Markup, type Span, type Table } from './markup.ts';
-import { applyEdits, canStartCell, type CellPlace, type Edit, findCell, findColumnGoal, findEdges, findGoal, findHeldTable, findLineEnd, findPadding, fitEdit, guardPipe, hasOuterPipe, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readPrefix, readSheet, type RowGoal, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from './table-cursor.ts';
+import { applyEdits, canStartCell, type CellPlace, type Edit, findButtons, findCell, findColumnGoal, findEdges, findGoal, findHeldTable, findLineEnd, findPadding, fitEdit, guardPipe, hasOuterPipe, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readPrefix, readSheet, type RowGoal, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from './table-cursor.ts';
 import { createSourceBreaker, measureCharacter } from './table-layout.ts';
 
 interface TableKeys extends vscode.Disposable {
@@ -87,6 +87,9 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     let pressed: { document: vscode.TextDocument; version: number; time: number; anchor: number; selected: Ends; lines?: Span } | undefined;
     // Where the end of the selection that the mouse drags was last, and where it was before that.
     let drag: { from?: number; to: number; exit?: SideExit } | undefined;
+    // The place of the button of a table that was just clicked, and the cell that it made.
+    let clicked: { document: vscode.TextDocument; offset: number; timer: NodeJS.Timeout } | undefined;
+    let made: { document: vscode.TextDocument; active: number; time: number } | undefined;
     // When the mouse last selected a part of a line, as a second click does.
     let wordTime = 0;
     // What the last delete left behind: the text, the cursor, and the rows that it took all text out of. Deletes that follow each other are undone together, as VS Code does with its own.
@@ -397,6 +400,46 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const above = selections.length === 1 && first ? findRow(first)?.above : undefined;
         lastDelete = above === undefined ? undefined : { text: applyEdits(text, plan.edits), active: plan.selections[0].active, rows: { from: above + 1, to: above + 1 }, isNewRow: true };
         return { ...plan, isOwnStep: true };
+    };
+
+    // Whether the mouse is on a button at the edge of a table, which adds a column or a row. VS Code does not tell when a button of the mouse is up, and takes every move of the mouse until then as a drag from the cursor. So the new cell comes a moment later, and the cursor stays in it when a drag still follows.
+    const followButtonClick = (editor: vscode.TextEditor): boolean => {
+        const { document, selections, selection } = editor;
+        const anchor = document.offsetAt(selection.anchor);
+        if (made?.document === document && made.active === anchor && Date.now() - made.time < 1000) {
+            if (!selection.isEmpty) editor.selection = new vscode.Selection(selection.anchor, selection.anchor);
+            return true;
+        }
+        if (clicked?.document === document && clicked.offset === anchor) return true;
+        clearTimeout(clicked?.timer);
+        clicked = undefined;
+        const text = document.getText();
+        if (selections.length > 1 || !selection.isEmpty || vscode.workspace.getConfiguration('editor', document).get('wordWrap') === 'off' || !findButtonAt(text, findDrawnTables(editor), anchor)) return false;
+        const { version } = document;
+        const timer = setTimeout(async () => {
+            clicked = undefined;
+            const tables = findDrawnTables(editor);
+            const found = editor === vscode.window.activeTextEditor && document.version === version && !target ? findButtonAt(text, tables, anchor) : undefined;
+            if (!found) return refresh();
+            const { table, isForRow } = found;
+            const last = table.rows.length - 1;
+            const place = { table, row: last, column: 0, cell: table.rows[last].cells[0] };
+            const plan = isForRow ? planRow(text, [{ anchor, active: anchor, from: anchor, to: anchor, anchorPlace: place, activePlace: place, isSpanning: false }], () => ({ above: last, column: 0 })) : planColumn(text, table, editor.visibleRanges.some((range) => range.contains(document.positionAt(table.from))) ? table.rows[0].to : anchor);
+            await aimAt(editor, text, tables, plan);
+            made = { document, active: document.offsetAt(editor.selection.active), time: Date.now() };
+        }, 100);
+        clicked = { document, offset: anchor, timer };
+        return true;
+    };
+
+    // Puts an empty column behind the last one, and the cursor into its cell in the row that ends at an offset, or in the last one above that has one. A row with fewer cells than the table has columns already has an empty one there.
+    const planColumn = (text: string, table: Table, rowEnd: number): Plan => {
+        const edits = [...widenHeader(text, table, ['']), ...table.rows.slice(1).filter(({ cells }) => cells.length === table.alignments.length).map((row) => addCells(text, row, ['']))];
+        // The first two are for the two lines of the header.
+        const found = edits.filter(({ from }) => from <= rowEnd).length - 1;
+        const index = found > 1 ? found : 0;
+        const active = edits[index].from + edits.slice(0, index + 1).reduce((sum, edit) => sum + edit.text.length, 0) - 2;
+        return { edits, selections: [{ anchor: active, active }], isOwnStep: true };
     };
 
     // Puts an empty table on the line of the cursor, or below the paragraph, the list or the block there when that line is not empty. The cursor goes into its first cell.
@@ -748,7 +791,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (needed <= old.length) return inCells;
             if (i === last.row && last.column >= old.length) cursor = last.text.length;
             const missing = Array.from({ length: needed - old.length }, (_value, k) => readText(i, old.length + k));
-            return [...inCells, ...(i === 0 ? widenHeader(text, table, missing) : [addCells(text, source.to, missing)])];
+            return [...inCells, ...(i === 0 ? widenHeader(text, table, missing) : [addCells(text, source, missing)])];
         });
         const end = table.to;
         const lineAbove = text.slice(text.lastIndexOf('\n', end - 1) + 1, end);
@@ -1071,6 +1114,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         vscode.window.onDidChangeTextEditorSelection(async ({ textEditor, kind }) => {
             if (textEditor !== vscode.window.activeTextEditor) return;
             const count = ++selectionCount;
+            if (kind === vscode.TextEditorSelectionChangeKind.Mouse && !target && followButtonClick(textEditor)) return;
             // A snippet puts the cursor behind it and then into its first gap. An answer to the first move would undo the second.
             if (kind === undefined) await catchUp();
             if (count === selectionCount) refresh(kind);
@@ -1114,20 +1158,36 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         dispose: () => {
             vscode.Disposable.from(...listeners).dispose();
             clearTimeout(settleTimer);
+            clearTimeout(clicked?.timer);
             clearImmediate(pendingContext);
             for (const name of contexts.keys()) void vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, false);
         },
     };
 }
 
-// Puts cells behind the last one of a row.
-function addCells(text: string, rowEnd: number, cells: string[]): Edit {
-    return { from: rowEnd, to: rowEnd, text: `${text[rowEnd - 1] === '|' ? '' : ' |'}${cells.map((cell) => ` ${cell} |`).join('')}` };
+// The button whose place an offset is.
+function findButtonAt(text: string, tables: Table[], offset: number): { table: Table; isForRow: boolean } | undefined {
+    for (const table of tables) {
+        if (offset < table.from || offset > table.to) continue;
+        const { forColumn, forRow } = findButtons(text, table);
+        if (offset === forRow || forColumn.includes(offset)) return { table, isForRow: offset === forRow };
+    }
+    return undefined;
+}
+
+// Puts cells behind the last one of a row. Text that the row has beyond the last column, which does not show, stays behind them.
+function addCells(text: string, { cells: old }: Table['rows'][number], cells: string[]): Edit {
+    const { to } = old.at(-1)!.room;
+    return writeCells(text, text[to] === '|' ? to + 1 : to, cells);
 }
 
 // Adds columns to a table. The header has the line of dashes below it.
-function widenHeader(text: string, { rows: [{ from, to }] }: Table, cells: string[]): Edit[] {
-    return [addCells(text, from + /^[^\r\n]*/.exec(text.slice(from))![0].trimEnd().length, cells), addCells(text, to, cells.map(() => '---'))];
+function widenHeader(text: string, { rows: [header] }: Table, cells: string[]): Edit[] {
+    return [addCells(text, header, cells), writeCells(text, text.slice(0, header.to).trimEnd().length, cells.map(() => '---'))];
+}
+
+function writeCells(text: string, offset: number, cells: string[]): Edit {
+    return { from: offset, to: offset, text: `${text[offset - 1] === '|' ? '' : ' |'}${cells.map((cell) => ` ${cell} |`).join('')}` };
 }
 
 // Folded lines are missing between the ranges in view.
