@@ -783,10 +783,10 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         case 'next': return { source: '', rules: (target, nameTarget) => drawn(`.view-line > span > :is(${nameTarget('last')}, ${nameTarget(`cell ${first - 1}`)}):hover ~ ${target}:not(:empty):not(&) { left: -99999px; }`) };
         // The spaces at the end of a piece. Where the piece ends its line, they are not drawn and take no room.
         case 'gap': return { source: change(`max-width: calc((1 - ${isLast}) * 99999px); margin-left: calc((${isLast} - 1) * 1px); padding-left: calc((1 - ${isLast}) * 1px); overflow: hidden;`) };
-        // A cell without text, as a box over the whole cell at the place where its text would start. The number is its column.
+        // A cell without text, as a box over the whole cell. The number is its column. VS Code scrolls to the cursor in it, whose place is the one of the element behind the box. So that element is where the text would start, and takes no room.
         case 'cell': {
             const left = first === 0 ? '0px' : `var(--l${first})`;
-            return { before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
+            return { rules: (target) => drawn(`.view-line > span > ${target} + *:not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
         }
         default: throw new Error(`No click target is called ${kind}.`);
     }

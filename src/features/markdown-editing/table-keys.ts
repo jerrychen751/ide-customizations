@@ -199,19 +199,21 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const reachTarget = async (editor: vscode.TextEditor) => {
         const { document } = editor;
         const toPosition = (offset: number) => document.positionAt(offset);
+        let isEdited = false;
         // Every letter that the user types on the way takes another round.
         for (let round = 0; target && round < 100; round++) {
             const wanted = target;
             const text = document.getText();
             if (text !== wanted.text) {
+                isEdited = true;
                 const edits = wanted.edits ?? [findDifference(text, wanted.text)];
                 const { version } = document;
                 sent = { version, edits };
                 // VS Code refuses an edit when the text has changed since.
                 const isDone = await editor.edit((builder) => edits.forEach(({ from, to, text: added }) => builder.replace(new vscode.Range(toPosition(from), toPosition(to)), added)), { undoStopBefore: wanted.isOwnStep, undoStopAfter: false });
                 sent = undefined;
-                // Nothing can change a file that is open for reading only.
-                if (!isDone && document.version === version) return;
+                // Nothing can change a file that is open for reading only, where VS Code still says that it did.
+                if (document.version === version) return;
                 if (target) target = { ...target, edits: undefined, isOwnStep: target.isOwnStep && !isDone };
                 continue;
             }
@@ -230,8 +232,15 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             placed = [];
             if (target !== wanted) continue;
             revealCursor(editor);
+            if (isEdited) revealInDrawing(editor);
             return;
         }
+    };
+
+    // VS Code scrolls sideways to a cursor as soon as the text has changed, before the table is drawn with it.
+    const revealInDrawing = (editor: vscode.TextEditor) => {
+        redraw();
+        setImmediate(() => editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active)));
     };
 
     const moveLandings = ({ document, contentChanges }: vscode.TextDocumentChangeEvent) => {
@@ -372,9 +381,23 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             }
             return { edits: [], selections: places.map((place, i) => ({ anchor: place ?? selections[i].active, active: place ?? selections[i].active })), isOwnStep: true };
         });
-        if (isDone) return;
+        if (isDone) return revealCell();
         if (to === 'below') await vscode.commands.executeCommand('type', { text: '\n' });
         else await vscode.commands.executeCommand(to === 'next' ? 'tab' : 'outdent');
+    };
+
+    // Brings the whole cell that a key went to into view: the side toward the next cell, then its start, and last the cursor, which counts most where the cell is wider than the window. VS Code scrolls sideways once for each time that it draws.
+    const revealCell = async () => {
+        const editor = vscode.window.activeTextEditor;
+        const selection = editor?.selection;
+        const place = editor && findCell(findDrawnTables(editor), editor.document.offsetAt(selection!.active));
+        if (!place) return;
+        const { cells, to } = place.table.rows[place.row];
+        for (const position of [editor.document.positionAt(cells[place.column + 1]?.from ?? to), editor.document.positionAt(place.cell.from), selection!.active]) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            if (!editor.selection.isEqual(selection!)) return;
+            editor.revealRange(new vscode.Range(position, position));
+        }
     };
 
     const addRow = async ({ above: isAbove = false }: { above?: boolean } = {}) => {
@@ -1095,11 +1118,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (kind === vscode.TextEditorSelectionChangeKind.Mouse && snapped.length === 1 && snapped[0].anchor === snapped[0].active) revealCursor(editor);
         }
         updateContext();
-        // VS Code scrolls sideways to a typed letter before the table is drawn with it.
-        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) {
-            redraw();
-            setImmediate(() => editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active)));
-        }
+        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) revealInDrawing(editor);
         tableCount = editor?.document.languageId === 'markdown' ? listTables(parseDocument(editor.document)).length : 0;
         if (goals && editor?.selections.map(({ active }) => editor.document.offsetAt(active)).join() !== goals.actives.join()) goals = undefined;
         const { active } = editor?.selection ?? {};
@@ -1138,7 +1157,10 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             unsure = isText && !target && !document.isDirty ? { event, before: settled } : undefined;
             if (!isText) return;
             if (reason !== undefined && halves?.document === document && halves.texts.includes(document.getText())) void vscode.commands.executeCommand(reason === vscode.TextDocumentChangeReason.Undo ? 'undo' : 'redo');
-            if (document !== vscode.window.activeTextEditor?.document) return;
+            const editor = vscode.window.activeTextEditor;
+            if (document !== editor?.document) return;
+            // Undo and Redo move the cursor after the change, and then it can go to a cell from there. The second answer comes after both.
+            if (reason !== undefined) void catchUp().then(catchUp).then(() => !target && contexts.get('inMarkdownTable') && revealInDrawing(editor));
             // The cursor follows an edit in a moment of its own. An edit that moves no cursor can still change what is next to it, or take away the line above a table that the cursor was in.
             pendingContext ??= setImmediate(async () => {
                 pendingContext = undefined;
