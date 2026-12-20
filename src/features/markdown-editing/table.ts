@@ -212,7 +212,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const kept = keep() ?? (marks.length > 0 ? keep(CLOSEST_LINES) : undefined);
                 if (kept && marks.length > 0) return { layout: kept, isKept: true };
                 const planned = plan();
-                return kept && planned && countLines(kept) <= countLines(planned) && kept.widths.every((width, column) => width <= planned.widths[column] * 1.5 && width >= Math.min(longestWords[column], planned.widths[column])) ? { layout: kept, isKept: true } : { layout: planned };
+                return kept && planned && countLines(kept) <= countLines(planned) && kept.padding >= planned.padding && kept.lineHeight >= planned.lineHeight && kept.widths.every((width, column) => width <= planned.widths[column] * 1.5 && width >= Math.min(longestWords[column], planned.widths[column])) ? { layout: kept, isKept: true } : { layout: planned };
             };
             const countLines = ({ lines }: TableLayout) => lines.reduce((sum, count) => sum + count, 0);
             const prefix = text.slice(firstLine, table.rows[0].from);
@@ -639,7 +639,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const html = isSpace ? ' ' : isPlain ? escapeXml(segment) : `<b${width === 2 ? ' class="wide"' : ''}>${escapeXml(segment)}</b>`;
                     // The spaces around the text of a cell are only read while an end of a selection is among them. They take room as text does, so that the cursor shows among them.
                     const isOuterSpace = isSpace && (at < cell.from || at >= cell.to);
-                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: segment === '/' || segment === '-' || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
+                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: (/[/-]/.test(segment) && !/\d/.test(text[at + 1])) || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
                 }
             }
             return units;
