@@ -42,6 +42,13 @@ interface Plan {
     isOwnStep?: boolean;
 }
 
+// Where the end of a selection is while the mouse drags it outside of the window, to the left or the right of a table, and how many rows further down than the lines of VS Code say.
+interface SideExit {
+    offset: number;
+    isLeft: boolean;
+    shift: number;
+}
+
 // The file and the cursors after all that the keys asked for.
 interface Target {
     document: vscode.TextDocument;
@@ -78,6 +85,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     let goals: { actives: number[]; values: RowGoal[] } | undefined;
     // The whole lines that the mouse began to select, with the number of a line or a third click, and where the selection starts since it was snapped to the cells.
     let pressed: { document: vscode.TextDocument; version: number; time: number; anchor: number; selected: Ends; lines?: Span } | undefined;
+    // Where the end of the selection that the mouse drags was last, and where it was before that.
+    let drag: { from?: number; to: number; exit?: SideExit } | undefined;
     // When the mouse last selected a part of a line, as a second click does.
     let wordTime = 0;
     // What the last delete left behind: the text, the cursor, and the rows that it took all text out of. Deletes that follow each other are undone together, as VS Code does with its own.
@@ -796,6 +805,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
                     pressed = { ...pressed!, time: Date.now(), anchor: pressed!.selected.anchor };
                     return pressed.selected;
                 }
+                if (isClick) drag = undefined;
                 if (isClick && !isHeld) pressed = undefined;
                 if (entered !== undefined) return { anchor: entered, active: entered };
                 // A cursor that a key was moving along its line goes on to the next cell that way.
@@ -806,13 +816,15 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             let activeNow = entered ?? document.offsetAt(active);
             // A drag over the numbers of lines goes on from the cell that the first line was snapped to. It ends at the start of a line of the editor, or at the end of the file. In a long row that can be in the middle of the text, at a place where the row breaks in a window of 40 columns or more. The drag takes in the whole row then.
             let lines = isHeld && (active.character === 0 || active.isEqual(document.lineAt(document.lineCount - 1).range.end)) ? pressed!.lines : undefined;
-            if (isHeld && !lines && pressed!.lines && (activeNow < pressed!.lines.from || activeNow > pressed!.lines.to) && findTable(active)) {
-                const { text, range, rangeIncludingLineBreak } = document.lineAt(active.line);
-                const findBreaks = createSourceBreaker(text, Number(editor.options.tabSize));
-                if (Array.from({ length: 460 }, (_value, i) => findBreaks(i + 40)).some((starts) => starts.includes(active.character))) {
-                    lines = pressed!.lines;
-                    activeNow = document.offsetAt(activeNow < lines.from ? range.start : rangeIncludingLineBreak.end);
-                }
+            if (isHeld && !lines && pressed!.lines && (activeNow < pressed!.lines.from || activeNow > pressed!.lines.to) && findTable(active) && canBreakAt(editor, active)) {
+                const { range, rangeIncludingLineBreak } = document.lineAt(active.line);
+                lines = pressed!.lines;
+                activeNow = document.offsetAt(activeNow < lines.from ? range.start : rangeIncludingLineBreak.end);
+            }
+            if (isClick) {
+                const exit = isHeld || !previous || lastActives!.anchors[i] !== anchorNow ? undefined : findSideExit(editor, tables, anchorNow, previous[i], active);
+                activeNow = exit?.offset ?? activeNow;
+                drag = { from: previous?.[i], to: activeNow, exit };
             }
             const anchor = !lines ? anchorNow : activeNow <= lines.from ? lines.to : lines.from;
             const isReversed = anchor > activeNow;
@@ -846,6 +858,29 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             return snapped;
         });
         return snapped.some(({ anchor, active }, i) => anchor !== document.offsetAt(editor.selections[i].anchor) || active !== document.offsetAt(editor.selections[i].active)) ? snapped : undefined;
+    };
+
+    // Where the end of a selection goes when the mouse drags it out at the left or the right edge of the window. VS Code puts it at the start or the end of its own line next to the mouse then, which can be in the middle of the source of a row, or belong to the row above or below the drawn one. In the table it goes to that end of the row, so a drag that goes too far selects what is up to the edge.
+    const findSideExit = (editor: vscode.TextEditor, tables: Table[], anchor: number, previous: number, active: vscode.Position): SideExit | undefined => {
+        const { document } = editor;
+        const [place, anchored] = [findCell(tables, previous), findCell(tables, anchor)];
+        const offset = document.offsetAt(active);
+        if (!place || !anchored || offset < place.table.from || offset > place.table.to) return undefined;
+        const { rows } = place.table;
+        const now = findCell([place.table], offset);
+        const [isAtStart, isAtEnd] = [!now && active.character === 0, !now && active.isEqual(document.lineAt(active.line).range.end)];
+        const { from, exit } = drag?.to === previous ? drag : {};
+        const isGoingLeft = from === undefined || findCell([place.table], from)?.row !== place.row ? undefined : previous < from;
+        // In the middle of the source, VS Code puts it where one of its lines starts, which is behind a space. A mouse that goes to the left over the cells comes to the end of a text instead, and one that goes to the right can come to such a place in the next column, or in its own one before it is at the end of a line of text.
+        const isInNextCell = now?.row === place.row && now.column === place.column + 1;
+        const isJump = now !== undefined && isGoingLeft !== undefined && (now.column !== place.column ? isGoingLeft || !isInNextCell : !isGoingLeft && offset < previous && /^(\s|$)/.test(document.getText().slice(previous, previous + 1)));
+        if (!isAtStart && !isAtEnd && !((exit || isJump) && canBreakAt(editor, active))) return undefined;
+        const isLeft = isAtStart || (!isAtEnd && (exit?.isLeft ?? isGoingLeft!));
+        const row = rows.filter((candidate) => document.positionAt(candidate.from).line <= active.line).length - 1;
+        // A drag along one row leaves the window next to that row, whatever line VS Code has there. From then on the rows count from it.
+        const shift = exit?.shift ?? (anchored.row === place.row ? place.row - row : 0);
+        const { cells } = rows[Math.min(Math.max(row + shift, 0), rows.length - 1)];
+        return cells.length === 0 ? undefined : { offset: isLeft ? cells[0].from : cells.at(-1)!.to, isLeft, shift };
     };
 
     // VS Code counts the columns of the source when it moves a cursor to another line, and the drawn cells are elsewhere. So a cursor that comes into a table goes to the cell that is drawn below or above it, and Page Up and Page Down keep the column.
@@ -1058,6 +1093,12 @@ export function findFolds({ visibleRanges }: vscode.TextEditor): Span[] {
 // The lines of a selection. One that ends at the start of a line has nothing of that line.
 function findWholeLines({ start, end }: vscode.Selection): Span {
     return { from: start.line, to: end.character === 0 && end.line > start.line ? end.line - 1 : end.line };
+}
+
+// Whether a line of the editor can start at a place in the source, in a window of 40 columns or more.
+function canBreakAt({ document, options }: vscode.TextEditor, { line, character }: vscode.Position): boolean {
+    const findBreaks = createSourceBreaker(document.lineAt(line).text, Number(options.tabSize));
+    return Array.from({ length: 460 }, (_value, i) => findBreaks(i + 40)).some((starts) => starts.includes(character));
 }
 
 // The one edit that turns a text into another one.
