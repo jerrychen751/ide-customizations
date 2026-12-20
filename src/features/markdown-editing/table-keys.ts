@@ -650,16 +650,22 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         }
         const isInStep = !target;
         const isDone = await perform((text, selections, tables) => {
-            const [{ active, activePlace, isSpanning, from: start, to: end }] = selections;
+            const [{ active, activePlace, anchorPlace, isSpanning, from: start, to: end }] = selections;
             const run = lastDelete?.active === active && lastDelete.text === text ? lastDelete : undefined;
             let emptied: Span | undefined;
             let plan: Plan | undefined;
             // VS Code knows whether it put in the second bracket of a pair by itself.
             if (to === 'left' && isInStep && selections.every(({ from, to: last }) => from === last && /^(\(\)|\[\]|\{\}|""|''|``)$/.test(text.slice(from - 1, from + 1)))) return undefined;
-            if (selections.length === 1 && activePlace) {
+            // Whole rows without text have nothing to empty, so they go at once, also when the line break behind the last one is selected too.
+            const selectedTable = selections.length === 1 && isSpanning && /^[\s>|]*$/.test(text.slice(start, end)) ? (activePlace ?? anchorPlace)?.table : undefined;
+            // Text behind the last column is not drawn, but it is still text.
+            const isBlank = (row: Table['rows'][number]) => hasNoText(row) && /^[\s|]*$/.test(text.slice(row.cells.at(-1)!.to, row.to));
+            const selectedRows = selectedTable?.rows.filter(({ cells }, index) => index > 0 && start <= cells[0].from && end >= cells.at(-1)!.to) ?? [];
+            if (selectedRows.length > 0 && selectedRows.every(isBlank) && /^[ \t]*(\r?\n[ \t>]*)?$/.test(text.slice(selectedTable!.to, Math.max(end, selectedTable!.to)))) plan = planRemoval(text, selectedTable!, { from: selectedTable!.rows.indexOf(selectedRows[0]), to: selectedTable!.rows.indexOf(selectedRows.at(-1)!) }, 0);
+            else if (selections.length === 1 && activePlace) {
                 const { table, row, column, cell } = activePlace;
                 // A second press takes away the rows that the first one emptied. So does one at the very start of a row without text. The header stays, unless the whole table goes.
-                const isEmpty = !isForward && row > 0 && column === 0 && start === end && active <= cell.from && /^[\s>|]*$/.test(table.rows[row].lines[0]);
+                const isEmpty = !isForward && row > 0 && column === 0 && start === end && active <= cell.from && isBlank(table.rows[row]);
                 const rows = run?.isNewRow && isForward ? undefined : run?.rows ?? (isEmpty ? { from: row, to: row } : undefined);
                 if (rows) plan = planRemoval(text, table, rows, column);
                 else if (isSpanning) {
@@ -769,7 +775,6 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         if (!lines) return undefined;
         const { from: start, to: end } = table.rows[row];
         const cutAt = copied?.text === pasted && copied.cutAt?.active === active && copied.cutAt.text === text ? copied.cutAt : undefined;
-        const hasNoText = (other: Table['rows'][number]) => other.cells.every((cell) => cell.from === cell.to);
         const isEmpty = !cutAt && hasNoText(table.rows[row]);
         // Rows that were copied fill as many empty ones, so a header that was cut can come back.
         if (isEmpty && copied?.text === pasted && row + lines.length <= table.rows.length && table.rows.slice(row, row + lines.length).every(hasNoText)) return undefined;
@@ -1219,6 +1224,10 @@ function findButtonAt(text: string, tables: Table[], offset: number): { table: T
         if (offset === forRow || forColumn.includes(offset)) return { table, isForRow: offset === forRow };
     }
     return undefined;
+}
+
+function hasNoText({ cells }: Table['rows'][number]): boolean {
+    return cells.every(({ from, to }) => from === to);
 }
 
 // Puts cells behind the last one of a row. Text that the row has beyond the last column, which does not show, stays behind them.
