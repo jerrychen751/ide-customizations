@@ -35,6 +35,11 @@
     },
     "commands": [
       {
+        "command": "ideCustomizations.markdownTable.insertTable",
+        "title": "Insert Table",
+        "category": "IDE Customizations"
+      },
+      {
         "command": "ideCustomizations.markdownTable.editAsSource",
         "title": "Edit Table as Raw Markdown",
         "category": "IDE Customizations"
@@ -43,11 +48,20 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "ideCustomizations.markdownTable.insertTable",
+          "when": "editorLangId == markdown && !editorReadonly && config.ideCustomizations.markdownEditing.enabled"
+        },
+        {
           "command": "ideCustomizations.markdownTable.editAsSource",
           "when": "editorLangId == markdown && config.ideCustomizations.markdownEditing.enabled"
         }
       ],
       "editor/context": [
+        {
+          "command": "ideCustomizations.markdownTable.insertTable",
+          "when": "editorLangId == markdown && !editorReadonly && config.ideCustomizations.markdownEditing.enabled && !ideCustomizations.inMarkdownTable",
+          "group": "1_modification@9"
+        },
         {
           "command": "ideCustomizations.markdownTable.editAsSource",
           "when": "ideCustomizations.inMarkdownTable",

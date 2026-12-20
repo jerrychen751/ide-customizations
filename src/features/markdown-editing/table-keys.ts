@@ -399,6 +399,51 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         return { ...plan, isOwnStep: true };
     };
 
+    // Puts an empty table on the line of the cursor, or below the paragraph, the list or the block there when that line is not empty. The cursor goes into its first cell.
+    const insertTable = async () => {
+        await arrival;
+        const editor = vscode.window.activeTextEditor;
+        if (editor?.document.languageId !== 'markdown') return;
+        const { document } = editor;
+        const text = document.getText();
+        const lineEnd = findLineEnd(text);
+        const isBlank = (line: number) => line < 0 || line >= document.lineCount || /^[\s>]*$/.test(document.lineAt(line).text);
+        const markups = parseDocument(document);
+        const tables = listTables(markups);
+        const blocks = [...tables.map((table) => findLines(document, table)), ...markups.flatMap(({ kind, from, to }, i) => {
+            const end = /^codeBlock(Raised)?Top$/.test(kind) ? markups.slice(i).find((markup) => markup.kind === 'codeBlockBottom')?.to ?? to : to;
+            const lines = { from: document.positionAt(from).line, to: document.positionAt(end).line };
+            return /^(heading|codeBlock|frontmatter)/.test(kind) || (kind === 'formula' && lines.to > lines.from) ? [lines] : [];
+        })];
+        const findBlock = (line: number) => blocks.find(({ from, to }) => from <= line && line <= to);
+        const { line: first } = editor.selection.active;
+        const isInPlace = isBlank(first) && !findBlock(first);
+        let last = first;
+        while (!isInPlace) {
+            const block = findBlock(last);
+            last = block?.to ?? last;
+            let next = last + 1;
+            while (next < document.lineCount && isBlank(next)) next++;
+            // A line that is further to the right below a blank one still belongs to the list above it.
+            if (block || next >= document.lineCount || (next === last + 1 ? findBlock(next) : !/^[\s>]*(\s{2}|\t)\S/.test(document.lineAt(next).text))) break;
+            last = next;
+        }
+        const { text: written, range } = document.lineAt(last);
+        const quote = written.trimStart().startsWith('>') ? `${readPrefix(written).trimEnd()} ` : '';
+        // On an empty line in a list, the table belongs to the item when it is as far to the right.
+        const plans = [isInPlace && !quote ? written : quote, quote].map((prefix) => {
+            const blank = prefix.trimEnd();
+            const row = writeEmptyRow(prefix, 2);
+            const above = isInPlace ? (isBlank(last - 1) ? '' : `${blank}${lineEnd}`) : `${lineEnd}${blank}${lineEnd}`;
+            const below = last + 1 < document.lineCount && isBlank(last + 1) ? '' : `${lineEnd}${blank}`;
+            const edit = { from: document.offsetAt(isInPlace ? range.start : range.end), to: document.offsetAt(range.end), text: `${above}${row.line}${lineEnd}${prefix}|${' --- |'.repeat(2)}${lineEnd}${row.line}${below}` };
+            const active = edit.from + above.length + row.rooms[0];
+            return { edits: [edit], selections: [{ anchor: active, active }], isOwnStep: true };
+        });
+        const plan = plans.find(({ edits }) => listTables(collectMarkup(applyEdits(text, edits))).length > tables.length);
+        if (plan) await aimAt(editor, text, tables, plan);
+    };
+
     // Moves, copies or deletes whole lines, with the commands of VS Code. The header stays in front of the line of dashes, and a row does not leave the table.
     const changeRows = async ({ command }: { command: string }) => {
         await arrival;
@@ -1020,7 +1065,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         lastActives = editor && { editor, version: editor.document.version, offsets: editor.selections.map(({ active }) => editor.document.offsetAt(active)), anchors: editor.selections.map(({ anchor }) => editor.document.offsetAt(anchor)), isByMouse: kind === vscode.TextEditorSelectionChangeKind.Mouse };
     };
 
-    const commands = { move: moveCursor, goToCell, addCursor, addRow, changeRows, insert: insertText, delete: deleteText, copy, cut, paste, undoCursor, editAsSource };
+    const commands = { move: moveCursor, goToCell, addCursor, addRow, insertTable, changeRows, insert: insertText, delete: deleteText, copy, cut, paste, undoCursor, editAsSource };
     const listeners = [
         ...Object.entries(commands).map(([name, run]) => vscode.commands.registerCommand(`ideCustomizations.markdownTable.${name}`, run)),
         vscode.window.onDidChangeTextEditorSelection(async ({ textEditor, kind }) => {

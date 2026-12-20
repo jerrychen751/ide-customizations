@@ -174,7 +174,8 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     return { cell, span, hasEnd: ends.length > 0, units: units.length === unitsAtRest.length ? unitsAtRest : units, unitsAtRest };
                 });
             });
-            const measureColumn = (column: number, key: 'units' | 'unitsAtRest') => Math.max(1, ...contents.map((cells) => (cells[column]?.[key] ?? []).reduce((sum, { width }) => sum + width, 0)));
+            // A column with nothing in it is wide enough to see and click.
+            const measureColumn = (column: number, key: 'units' | 'unitsAtRest') => Math.max(...contents.map((cells) => (cells[column]?.[key] ?? []).reduce((sum, { width }) => sum + width, 0))) || 5;
             // The columns are planned for the table as it is without a selection, so that a click in a cell moves no column.
             const widthsAtRest = alignments.map((_alignment, column) => measureColumn(column, 'unitsAtRest'));
             const linesAtRest = contents.map((cells) => cells.map((content, column) => content && countCellLines(content.unitsAtRest, widthsAtRest[column])));
