@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { breakCellLines, countCellLines, countCutWords, countSourceLines, findLineStarts, layoutTable, measureCharacter, planWidths, shareWidths, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
+import { breakCellLines, countCellLines, weighCutWords, countSourceLines, findLineStarts, layoutTable, measureCharacter, planWidths, shareWidths, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
 
 const split = (text: string) => [...text].map((char) => ({ width: measureCharacter(char), isSpace: char === ' ', canBreakAfter: char === '/' }));
 
@@ -61,15 +61,23 @@ test('plans the widths of the columns for the room there is', () => {
     assert.deepEqual(planWidths([[countCellLines([{ width: 3 }], 3)]], [3])(2), undefined);
 });
 
-test('cuts a word in two only where that saves a line', () => {
-    assert.deepEqual(countCutWords(split('ab 漢 cdef'), 5), [3, 1, 1, 0, 0]);
+test('cuts a word in two only where there is no room for it', () => {
+    assert.deepEqual(weighCutWords(split('ab 漢 cdef'), 5), [300, 100, 100, 0, 0]);
+    // An address is long enough to be cut in most tables.
+    assert.equal(weighCutWords(split('x'.repeat(40)), 30)[29], 1);
     const rows = [['topic', 'notes'], ['budget', 'word '.repeat(12).trim()]];
     const widths = [6, 59];
     const cells = rows.map((row) => row.map((text, column) => countCellLines(split(text), widths[column])));
-    const cutWords = widths.map((width, column) => rows.map((row) => countCutWords(split(row[column]), width)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])));
+    const cutWords = widths.map((width, column) => rows.map((row) => weighCutWords(split(row[column]), width)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])));
     // Four lines with the word cut, or five with the word as it is.
     assert.deepEqual(planWidths(cells, widths)(24), [5, 19]);
     assert.deepEqual(planWidths(cells, widths, cutWords)(24), [6, 18]);
+    // Where a cut word counts as a part of a line, the search for the widths still ends.
+    const [x, y] = ['x'.repeat(21), 'y'.repeat(24)];
+    const long = [['table', 'meeting'], ['meeting budget', 'table table'], ['budget budget budget word', `meeting ${x}`], ['to word word of of', 'word budget a word budget'], [`${x} ${y}`, 'table']];
+    const longest = [46, 29];
+    const weights = longest.map((width, column) => long.map((row) => weighCutWords(split(row[column]), width)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])).map((sum) => sum * 0.01));
+    assert.deepEqual(planWidths(long.map((row) => row.map((text, column) => countCellLines(split(text), longest[column]))), longest, weights)(7)?.reduce((sum, width) => sum + width), 7);
 });
 
 test('shares the room among the columns in equal parts', () => {
@@ -88,13 +96,15 @@ test('widens a column for a cell that got longer, when that keeps its row as tal
     const before = [[count('name', 4), count('note', 9)], [count('code', 4), count('some text', 9)]];
     // The cell shows its two symbols, and would take a second line.
     const after = [before[0], [count('`code`', 6), before[1][1]]];
-    assert.deepEqual(widenColumns([4, 9], 15, before, after), [6, 9]);
-    assert.deepEqual(widenColumns([4, 9], 14, before, after), [4, 9]);
+    assert.deepEqual(widenColumns([4, 9], 15, before, after, [4, 4]), [6, 9]);
+    assert.deepEqual(widenColumns([4, 9], 14, before, after, [4, 4]), [4, 9]);
     // Without free room, another column gives what it does not need.
-    assert.deepEqual(widenColumns([4, 12], 16, before, after), [6, 10]);
+    assert.deepEqual(widenColumns([4, 12], 16, before, after, [4, 4]), [6, 10]);
+    // Not when that would cut a word of its own.
+    assert.deepEqual(widenColumns([4, 12], 16, before, after, [4, 11]), [4, 12]);
     // Another cell of the column takes two lines, and its text would move.
     const wrapped = [...before, [count('ab cd', 5), count('', 9)]];
-    assert.deepEqual(widenColumns([4, 9], 15, wrapped, [...after, wrapped[2]]), [4, 9]);
+    assert.deepEqual(widenColumns([4, 9], 15, wrapped, [...after, wrapped[2]], [4, 4]), [4, 9]);
 });
 
 test('keeps the text at its full size, and has no layout when it cannot fit', () => {

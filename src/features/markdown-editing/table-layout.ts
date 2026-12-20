@@ -126,10 +126,10 @@ export function countCellLines(units: CellUnit[], maxWidth: number): number[] {
     });
 }
 
-// How many words of a cell are cut in two at each width from 1 up.
-export function countCutWords(units: CellUnit[], maxWidth: number): number[] {
+// How much it counts, in lines, that words of a cell are cut in two at each width from 1 up. A name or a price in two pieces is worse than any new line, but a long address has to be cut in most tables.
+export function weighCutWords(units: CellUnit[], maxWidth: number): number[] {
     const words = splitWords(units);
-    return Array.from({ length: maxWidth }, (_value, i) => words.filter(({ width }) => width > i + 1).length);
+    return Array.from({ length: maxWidth }, (_value, i) => words.reduce((sum, { width }) => sum + (width <= i + 1 ? 0 : width > 20 ? 1 : 100), 0));
 }
 
 // The width of the longest word of a cell.
@@ -197,7 +197,7 @@ export function shareWidths(leastWidths: number[], naturalWidths: number[]): (ro
     };
 }
 
-// Plans the widths of the columns for every room there can be. The answer for a room is the widths at which the whole table takes the fewest lines of text, or undefined when something that cannot be split is too wide. The cell lines are by row, column and width. With the cut words of each column by width, a word that is cut counts as much as a line.
+// Plans the widths of the columns for every room there can be. The answer for a room is the widths at which the whole table takes the fewest lines of text, or undefined when something that cannot be split is too wide. The cell lines are by row, column and width. With the cut words of each column by width, the columns keep their words whole where there is room for that.
 export function planWidths(cellLines: (number[] | undefined)[][], naturalWidths: number[], cutWords?: number[][]): (room: number) => number[] | undefined {
     const countLines = (row: number, column: number, width: number) => cellLines[row][column]?.[width - 1] ?? 1;
     const countCuts = (column: number, width: number) => cutWords?.[column][width - 1] ?? 0;
@@ -260,15 +260,32 @@ export function planWidths(cellLines: (number[] | undefined)[][], naturalWidths:
                             const rest = cells.find(({ column }) => column !== to && column !== from)?.lines ?? 1;
                             return sum + cells[0].lines - Math.max(rest, countLines(row, to, wide + step), countLines(row, from, narrow - step));
                         }, countCuts(to, wide) + countCuts(from, narrow) - countCuts(to, wide + step) - countCuts(from, narrow - step));
-                        if (saved <= 0) continue;
+                        // Cut words can count as a part of a line, so what saves nothing can come out a little above zero. Two columns would hand the same room to each other without an end.
+                        if (saved < 1e-6) continue;
                         move = { to, from, step };
                         break search;
                     }
                 }
             }
-            if (!move) break;
-            chosen[move.to] += move.step;
-            chosen[move.from] -= move.step;
+            if (move) {
+                chosen[move.to] += move.step;
+                chosen[move.from] -= move.step;
+                continue;
+            }
+            // Several columns together can have room that costs no line, where none of them alone has enough. So this takes a line from one row after the other and looks for the least widths that the rows need then.
+            const least = cellLines.map((_cells, row) => chosen.map((width, column) => {
+                const findLeast = (lines: number) => {
+                    let wanted = width;
+                    while (wanted < naturalWidths[column] && countLines(row, column, wanted) > lines) wanted++;
+                    while (wanted > 1 && countLines(row, column, wanted - 1) <= lines && countCuts(column, wanted - 1) <= countCuts(column, width)) wanted--;
+                    return wanted;
+                };
+                return { asTall: findLeast(ranked[row][0].lines), lower: ranked[row][0].lines > 1 ? findLeast(ranked[row][0].lines - 1) : Infinity };
+            }));
+            const highest = chosen.map((_width, column) => least.map((cells) => cells[column].asTall).sort((a, b) => b - a));
+            const narrower = least.map((cells) => cells.map(({ asTall, lower }, column) => Math.max(highest[column][0] === asTall ? highest[column][1] ?? 1 : highest[column][0], lower))).find((widths) => widths.reduce((sum, width) => sum + width, 0) <= room);
+            if (!narrower) break;
+            chosen.splice(0, chosen.length, ...narrower);
         }
         // Room that saves no line goes to all the columns that are narrower than they want to be, so that the table keeps its width while the user types.
         return shareWidths(chosen, naturalWidths)(room);
@@ -276,7 +293,7 @@ export function planWidths(cellLines: (number[] | undefined)[][], naturalWidths:
 }
 
 // Widens the columns in which a cell takes more lines than its row had with the cell lines from before, where the room allows it, so that the row stays as tall as it was. Only a column whose cells each took one line widens, because the text of its other cells stays where it is then.
-export function widenColumns(widths: number[], room: number, linesBefore: (number[] | undefined)[][], cellLines: (number[] | undefined)[][]): number[] {
+export function widenColumns(widths: number[], room: number, linesBefore: (number[] | undefined)[][], cellLines: (number[] | undefined)[][], longestWords: number[]): number[] {
     const widened = [...widths];
     let free = room - widths.reduce((sum, width) => sum + width, 0);
     const countBefore = (row: number, column: number) => linesBefore[row][column]?.[widths[column] - 1] ?? 1;
@@ -289,9 +306,10 @@ export function widenColumns(widths: number[], room: number, linesBefore: (numbe
             if (needed <= widened[column]) continue;
             const missing = needed - widened[column] - free;
             if (missing > 0) {
-                // Another column gives what is missing, if it has that much without a new line in any row.
-                const giver = widened.findIndex((width, other) => other !== column && width > missing && cellLines.every((others, i) => (others[other]?.[width - missing - 1] ?? 1) <= tallest[i]));
-                if (giver < 0) continue;
+                // The column with the most room past its longest word gives what is missing, if it has that much without a new line in any row.
+                const spare = widened.map((width, other) => (other === column || cellLines.some((others, i) => (others[other]?.[width - missing - 1] ?? 1) > tallest[i]) ? -1 : width - longestWords[other]));
+                const giver = spare.indexOf(Math.max(...spare));
+                if (spare[giver] < missing) continue;
                 widened[giver] -= missing;
                 free += missing;
             }

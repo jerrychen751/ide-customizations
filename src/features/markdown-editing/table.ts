@@ -2,7 +2,7 @@ import { formatInlineFormula, growToSymbols } from './draw.ts';
 import type { FormulaRenderer } from './formula.ts';
 import type { CodeHighlighter, CodeToken } from './highlighter.ts';
 import type { Span, Table, TableCell } from './markup.ts';
-import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countCutWords, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, widenColumns } from './table-layout.ts';
+import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, weighCutWords, widenColumns } from './table-layout.ts';
 
 export interface EditorMetrics {
     fontFamily: string;
@@ -47,6 +47,8 @@ export interface DrawnRow {
 // How wide the columns of a table are from this width of the editor on, and the longest word of each column by then.
 export interface ColumnWidths {
     from: number;
+    // The width that they were planned for, which can be a little less.
+    planned: number;
     widths: number[];
     padding: number;
     longestWords: number[];
@@ -174,34 +176,40 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const naturalWidths = alignments.map((_alignment, column) => Math.max(widthsAtRest[column], measureColumn(column, 'units')));
             const cellLines = contents.map((cells, row) => cells.map((content, column) => content && (content.units === content.unitsAtRest ? linesAtRest[row][column] : countCellLines(content.units, naturalWidths[column]))));
             const longestWords = alignments.map((_alignment, column) => Math.max(...contents.map((cells) => measureLongestWord(cells[column]?.unitsAtRest ?? []))));
+            const addCuts = (widths: number[], key: 'units' | 'unitsAtRest', weight: number) => widths.map((width, column) => contents.map((cells) => weighCutWords(cells[column]?.[key] ?? [], width)).reduce((sums, cuts) => sums.map((sum, at) => sum + cuts[at])).map((sum) => sum * weight));
+            // The plans for a table, from the one that changes least while the user types over those that keep words whole, and those where a cut word counts as one line or a third of one, to those that take the fewest lines. A half is for the text with the symbols that show in it now.
             const readPlan = remember((i) => {
-                if (i === 3) return planWidths(cellLines, naturalWidths);
-                const cutWords = i === 1 ? widthsAtRest.map((width, column) => contents.map((cells) => countCutWords(cells[column]?.unitsAtRest ?? [], width)).reduce((sums, cuts) => sums.map((sum, at) => sum + cuts[at]))) : undefined;
-                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, cutWords);
-                return (room: number) => {
+                const weight = [0, 1, 0.01, 0.003, 0][Math.floor(i)];
+                if (i % 1 > 0) return remember(planWidths(cellLines, naturalWidths, weight > 0 ? addCuts(naturalWidths, 'units', weight) : undefined));
+                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, weight > 0 ? addCuts(widthsAtRest, 'unitsAtRest', weight) : undefined);
+                return remember((room) => {
                     const widths = plan(room);
-                    return widths && widenColumns(widths, room, linesAtRest, cellLines);
-                };
+                    return widths && widenColumns(widths, room, linesAtRest, cellLines, longestWords);
+                });
             });
             const widest = readPlan(0)(Infinity)!;
-            // The first plan whose text fits: the one that changes least while the user types, the one that keeps words whole, the one that takes the fewest lines, and the one for the text with the symbols that show in it now.
+            // The first plan whose text fits: the one that changes least while the user types, the ones that keep words whole, and the ones that take the fewest lines.
             const isAtRest = cellLines.every((lines, row) => lines.every((cell, column) => cell === linesAtRest[row][column]));
             const findLayout = (counts: number[], columns: number, before?: ColumnWidths): { layout?: TableLayout; isKept?: boolean } => {
                 const room = before ? columns - countFrameColumns(alignments.length, before.padding, fontSize) - before.widths.reduce((sum, width) => sum + width, 0) : -1;
                 const isKeeping = room >= 0 && before!.widths.length === alignments.length && before!.widths.every((width, column) => width >= longestWords[column] || before!.longestWords[column] >= longestWords[column]);
-                const keep = (closest?: number) => (isKeeping ? layoutTable((all) => widenColumns(before!.widths, all, linesAtRest, cellLines), cellLines, counts, columns, fontSize, lineHeight, overhang, [before!.padding], closest) : undefined);
-                const plan = (closest?: number) => {
-                    for (const i of isAtRest ? [0, 1, 2] : [0, 1, 2, 3]) {
-                        const layout = layoutTable(readPlan(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
-                        if (layout) return layout;
+                const keep = (closest?: number) => (isKeeping ? layoutTable((all) => widenColumns(before!.widths, all, linesAtRest, cellLines, longestWords), cellLines, counts, columns, fontSize, lineHeight, overhang, [before!.padding], closest) : undefined);
+                const plan = (): TableLayout | undefined => {
+                    for (const plans of isAtRest ? [[0, 1], [2], [3], [4]] : [[0, 1, 1.5], [2, 2.5], [3, 3.5], [4, 4.5]]) {
+                        for (const closest of [undefined, CLOSEST_LINES]) {
+                            for (const i of plans) {
+                                const layout = layoutTable(readPlan(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
+                                if (layout) return layout;
+                            }
+                        }
                     }
                     return undefined;
                 };
-                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines and leaves no column much too wide. Lines that are very close are better than columns that move, and than the source.
+                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines, cuts no word and leaves no column much too wide. Lines that are very close are better than columns that move, and than the source.
                 const kept = keep() ?? (marks.length > 0 ? keep(CLOSEST_LINES) : undefined);
                 if (kept && marks.length > 0) return { layout: kept, isKept: true };
                 const planned = plan();
-                return kept && planned && countLines(kept) <= countLines(planned) && kept.widths.every((width, column) => width <= planned.widths[column] * 1.5) ? { layout: kept, isKept: true } : { layout: planned ?? plan(CLOSEST_LINES) };
+                return kept && planned && countLines(kept) <= countLines(planned) && kept.widths.every((width, column) => width <= planned.widths[column] * 1.5 && width >= Math.min(longestWords[column], planned.widths[column])) ? { layout: kept, isKept: true } : { layout: planned };
             };
             const countLines = ({ lines }: TableLayout) => lines.reduce((sum, count) => sum + count, 0);
             const prefix = text.slice(firstLine, table.rows[0].from);
@@ -221,7 +229,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const previous = buckets.at(-1);
                 const before = columnsBefore.filter(({ from }) => from <= columns).at(-1);
                 // The widths from before need the room that they were planned for, which can be more than the step.
-                const planned = columns < widestColumns ? Math.max(step, before?.from ?? 0) : widestColumns;
+                const planned = columns < widestColumns ? Math.max(step, before?.planned ?? 0) : widestColumns;
                 if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns) continue;
                 // Where all of the table fits, each column is as wide as its text.
                 const { layout, isKept } = findLayout(counts, planned - indent, columns < widestColumns ? before : undefined);
@@ -229,7 +237,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const widths = layout ? `${layout.padding} ${layout.widths.join(' ')}` : '';
                 if (!shapes.has(widths)) shapes.set(widths, buckets.length);
                 // Columns that are wider only while symbols show in a cell count as they were.
-                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords } : before;
+                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords, planned } : before;
                 if (chosen && JSON.stringify([chosen.padding, chosen.widths]) !== JSON.stringify([columnsNow.at(-1)?.padding, columnsNow.at(-1)?.widths])) columnsNow.push({ ...chosen, from: columns });
                 buckets.push({ columns, planned, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
             }
