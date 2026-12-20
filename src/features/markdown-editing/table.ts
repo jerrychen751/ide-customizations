@@ -642,7 +642,11 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const html = isSpace ? ' ' : isPlain ? escapeXml(segment) : `<b${width === 2 ? ' class="wide"' : ''}>${escapeXml(segment)}</b>`;
                     // The spaces around the text of a cell are only read while an end of a selection is among them. They take room as text does, so that the cursor shows among them.
                     const isOuterSpace = isSpace && (at < cell.from || at >= cell.to);
-                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: (/[/-]/.test(segment) && !/\d/.test(text[at + 1])) || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
+                    // The last character that is drawn in front of this one, and the next one of the source.
+                    const [before, after] = [text[(units.at(-1)?.end ?? cell.from) - 1], text[at + 1]];
+                    // A long word can go on in the next line behind a dash or a slash, but not in the middle of a date, a number such as 3/4 or a name such as --dry-run.
+                    const isBreak = /[/-]/.test(segment) && !/[\s|([{"'<-]/.test(before) && !/[/-]/.test(after) && !(/\d/.test(after) && (segment === '-' || /\d/.test(before)));
+                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: isBreak || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
                 }
             }
             return units;
