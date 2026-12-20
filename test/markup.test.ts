@@ -67,6 +67,7 @@ test('reads code in a list without its indentation', () => {
 test('replaces list symbols and checkboxes', () => {
     assert.equal(hideMarkup('- one\n- [ ] two\n- [x] three\n1. four\n2. [ ] five'), ' one\n two\n three\n1. four\n2.  five');
     assert.deepEqual(read('- [ ] two\n- [x] three', 'doneTaskText'), ['three']);
+    assert.deepEqual(read('> - [x] > 3  \n>   four ', 'doneTaskText'), ['> 3', 'four']);
 });
 
 test('sees no checkbox without a space behind it, with both kinds of line endings', () => {

@@ -325,7 +325,8 @@ export function collectMarkup(source: string): Markup[] {
             const isDone = text[marker.from + 1] !== ' ';
             add(isDone ? 'doneTask' : 'openTask', box, { source: box });
             hide(box, box);
-            if (isDone) add('doneTaskText', { from: skipSpace(text, marker.to), to: marker.parent!.to });
+            // Neither the spaces around a line nor the > of a quote in front of a further one are done.
+            for (const { index, 0: { length } } of isDone ? text.slice(marker.to, marker.parent!.to).matchAll(/(?<=^\s*)\S(.*\S)?|[^\s>](.*\S)?/g) : []) add('doneTaskText', { from: marker.to + index, to: marker.to + index + length });
         } else if (!isOrdered) {
             add('bullet', mark, { source: mark });
             hide(mark, mark);
