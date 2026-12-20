@@ -75,7 +75,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     // The selections that the last changes left behind, by the text after each one. VS Code does not know them when it does a change again.
     let reached: { document: vscode.TextDocument; selections: Map<string, Ends[]> } | undefined;
     // The lines of the table that shows as source in each file. They move along with the edits above them and in them.
-    const sourceLines = new WeakMap<vscode.TextDocument, Span>();
+    const sourceLines = new WeakMap<vscode.TextDocument, Span & { isTyped?: boolean }>();
     // Where the cursors were before they last moved, which tells the way a cursor was going.
     let lastActives: { editor: vscode.TextEditor; version: number; offsets: number[]; anchors: number[]; isByMouse: boolean } | undefined;
     // The line of the cursor, and the column that it goes up and down in outside of the tables.
@@ -895,7 +895,14 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (range.end.line < lines.from) from += added;
             if (range.start.line <= lines.to) to += added;
         }
-        sourceLines.set(document, { from, to });
+        sourceLines.set(document, { ...lines, from, to });
+        if (!lines.isTyped || contentChanges.some(({ text }) => text !== '')) return;
+        // A row typed by hand that is deleted or undone again leaves a blank line below the table, and nothing to show as it is written.
+        const readLine = (line: number) => (line < document.lineCount ? document.lineAt(line).text : '');
+        const below = contentChanges.map(({ range }) => range.start.line).filter((line) => from < line && line <= lines.to && /^[\s>]*$/.test(readLine(line)) && !readLine(line + 1).includes('|'));
+        if (below.length === 0 || !listTables(parseDocument(document)).some((table) => below.includes(findLines(document, table).to + 1))) return;
+        sourceLines.delete(document);
+        redraw();
     };
 
     // A table that the user types by hand is one as soon as its line of dashes is valid, with the cursor still in that line. A row typed below a table starts with a pipe alone. Drawn at once, such a table would take the cursor away from where the user types, so it shows as it is written until the cursor leaves it.
@@ -912,7 +919,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         });
         const isNewRow = text === '|' && /^[\s>]*\|$/.test(document.lineAt(range.start.line).text);
         if (!table || (!isNewRow && findCell([table], rangeOffset + text.length) && listTables(parseDocument(document)).length <= tableCount)) return;
-        sourceLines.set(document, findLines(document, table));
+        sourceLines.set(document, { ...findLines(document, table), isTyped: true });
     };
 
     // A cursor on a table but not in a cell would be on a pipe or in the line of dashes, which the drawn table has no place for. It goes to a cell.
