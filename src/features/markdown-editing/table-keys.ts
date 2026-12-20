@@ -89,7 +89,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     let drag: { from?: number; to: number; exit?: SideExit } | undefined;
     // The place of the button of a table that was just clicked, and the cell that it made.
     let clicked: { document: vscode.TextDocument; offset: number; timer: NodeJS.Timeout } | undefined;
-    let made: { document: vscode.TextDocument; active: number; time: number } | undefined;
+    let made: { document: vscode.TextDocument; version: number; active: number } | undefined;
+    let madeTime = 0;
     // When the mouse last selected a part of a line, as a second click does.
     let wordTime = 0;
     // What the last delete left behind: the text, the cursor, and the rows that it took all text out of. Deletes that follow each other are undone together, as VS Code does with its own.
@@ -429,10 +430,11 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const followButtonClick = (editor: vscode.TextEditor): boolean => {
         const { document, selections, selection } = editor;
         const anchor = document.offsetAt(selection.anchor);
-        if (made?.document === document && made.active === anchor && Date.now() - made.time < 1000) {
+        if (made?.document === document && made.active === anchor && made.version === document.version && Date.now() - madeTime < 2000) {
             if (!selection.isEmpty) editor.selection = new vscode.Selection(selection.anchor, selection.anchor);
             return true;
         }
+        made = undefined;
         if (clicked?.document === document && clicked.offset === anchor) return true;
         clearTimeout(clicked?.timer);
         clicked = undefined;
@@ -449,7 +451,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             const place = { table, row: last, column: 0, cell: table.rows[last].cells[0] };
             const plan = isForRow ? planRow(text, [{ anchor, active: anchor, from: anchor, to: anchor, anchorPlace: place, activePlace: place, isSpanning: false }], () => ({ above: last, column: 0 })) : planColumn(text, table, editor.visibleRanges.some((range) => range.contains(document.positionAt(table.from))) ? table.rows[0].to : anchor);
             await aimAt(editor, text, tables, plan);
-            made = { document, active: document.offsetAt(editor.selection.active), time: Date.now() };
+            made = { document, version: document.version, active: document.offsetAt(editor.selection.active) };
+            madeTime = Date.now();
         }, 100);
         clicked = { document, offset: anchor, timer };
         return true;
@@ -951,6 +954,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             // A third click selects the whole line, pipes included, as a click on the number of the line does. In a table it selects the text of the cell that the click was in.
             const clicked = isClick && isWholeLine && cameFrom?.line === start.line && end.line <= start.line + 1 && Date.now() - wordTime < 600 ? findCell(tables, previous![i])?.cell : undefined;
             if (clicked) return press({ anchor: clicked.from, active: clicked.to });
+            // Quick clicks on a button end up in the new cell, where the fourth one would select the whole file. VS Code reports that as if a key did it.
+            if (first === 0 && last === text.length && pressed?.document === document && pressed.version === document.version && Date.now() - pressed.time < 500 && Date.now() - madeTime < 5000) return press(pressed.selected);
             if (isClick && !isWholeLine) wordTime = Date.now();
             // A drag over text starts where the mouse was before. One that takes in whole lines is still none over the numbers of lines.
             const isPress = isClick && isWholeLine && !(previous && lastActives!.isByMouse && lastActives!.anchors[i] === anchorNow);
@@ -1134,6 +1139,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         vscode.window.onDidChangeTextEditorSelection(async ({ textEditor, kind }) => {
             if (textEditor !== vscode.window.activeTextEditor) return;
             const count = ++selectionCount;
+            if (kind === vscode.TextEditorSelectionChangeKind.Keyboard) made = undefined;
             if (kind === vscode.TextEditorSelectionChangeKind.Mouse && !target && followButtonClick(textEditor)) return;
             // A snippet puts the cursor behind it and then into its first gap. An answer to the first move would undo the second.
             if (kind === undefined) await catchUp();

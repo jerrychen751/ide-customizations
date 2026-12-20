@@ -37,7 +37,7 @@ export interface Drawing {
     rowsAtRest: Map<string, { text: string; drawn: DrawnRow; version: number; line: number }>;
     targets: Map<string, vscode.DecorationOptions[]>;
     rowTargets: { starts: vscode.DecorationOptions[]; ends: vscode.DecorationOptions[] };
-    buttons: { cells: vscode.DecorationOptions[]; columns: vscode.DecorationOptions[]; rows: vscode.DecorationOptions[] };
+    buttons: { columns: vscode.DecorationOptions[]; rows: vscode.DecorationOptions[] };
     // The rules for the lines of the editor, for a drag over them and for the formulas in them.
     lineRules: string[];
 }
@@ -59,7 +59,7 @@ const writtenCss = new Map<string, string[]>();
 
 // The lines are the ones to draw. Click targets are many, so only the tables on the lines near the ones in view get them. The symbols show around the settled selections, which lag behind the selections while the mouse moves the cursor. The tables to show as source are the ones that the user asked to see as they are written. While the user types, some of the last drawing stays, and the lines in view are drawn anew.
 export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage }: Renderers, sourceTables: Table[], folds: Span[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
-    const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, buttons: { cells: [], columns: [], rows: [] }, lineRules: [] };
+    const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, buttons: { columns: [], rows: [] }, lineRules: [] };
     const toSpan = ({ from, to }: Span) => ({ from: document.offsetAt(new vscode.Position(from, 0)), to: document.offsetAt(document.lineAt(to).range.end) });
     const window = toSpan(lines);
     const targetWindow = toSpan(targetLines);
@@ -325,10 +325,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     // Without word wrap, VS Code takes every click far to the right of a row for one at its end, which is the place of a button.
     for (const table of isWrapped ? drawnTables.keys() : []) {
         const { forColumn, forRow } = findButtons(text, table);
-        if (forColumn.length === 0) continue;
         const toPlaces = (offsets: number[]) => offsets.filter((offset) => targetWindow.from <= offset && offset <= targetWindow.to).map((offset) => ({ range: toRange({ from: offset, to: offset }) }));
-        // The box that a button is tied to has to come before it in the page, also on the first line of a header without rows.
-        drawing.buttons.cells.push(...toPlaces([...forColumn, table.rows.at(-1)!.to].map((offset) => offset - 1)));
         drawing.buttons.columns.push(...toPlaces(forColumn));
         if (forRow !== undefined) drawing.buttons.rows.push(...toPlaces([forRow]));
     }
