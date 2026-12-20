@@ -6,7 +6,7 @@ import { type CodeBlock, type HeadingKind, listTables, type Markup, type MarkupK
 import { HEADING_SIZES, injectCss, MUTED } from './styles.ts';
 import { findButtons } from './table-cursor.ts';
 import { countColumns, countSourceLines, createSourceBreaker, measureCharacter } from './table-layout.ts';
-import { type ColumnWidths, type DrawnRow, type DrawnTable, type EditorMetrics, PART_SIZE, type Selection, styleRowPicture, type TableRenderer } from './table.ts';
+import { type ColumnWidths, type DrawnRow, type DrawnTable, type EditorMetrics, PART_SIZE, type Selection, styleHoveredTable, styleRowPicture, type TableRenderer } from './table.ts';
 
 export interface TokenStyle {
     color: string;
@@ -325,6 +325,8 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     // Without word wrap, VS Code takes every click far to the right of a row for one at its end, which is the place of a button.
     for (const table of isWrapped ? drawnTables.keys() : []) {
         const { forColumn, forRow } = findButtons(text, table);
+        if (forColumn.length === 0) continue;
+        drawing.tableSources.get(`${tables.indexOf(table)}`)!.css += ` ${styleHoveredTable(tables.indexOf(table), forRow !== undefined)}`;
         const toPlaces = (offsets: number[]) => offsets.filter((offset) => targetWindow.from <= offset && offset <= targetWindow.to).map((offset) => ({ range: toRange({ from: offset, to: offset }) }));
         drawing.buttons.columns.push(...toPlaces(forColumn));
         if (forRow !== undefined) drawing.buttons.rows.push(...toPlaces([forRow]));

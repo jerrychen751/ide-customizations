@@ -323,8 +323,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             // VS Code scrolls sideways as far as its widest line reaches. The text in a line is as wide as the line with its padding, and the rules that ask the line for its width see it without. VS Code also scrolls to the place of a click, and a click on a button of the table is one on the end of a row, so that end is next to the right edge of the table (--behind).
             const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout, isWide }) => (layout ? `--d: block; --i: inline;${isWide ? ` --behind: calc(${writeRight(layout)} - 30px); box-sizing: content-box; padding-right: calc(${writeWidth(layout)} - 100cqw);` : ''}` : undefined))));
             const half = Math.floor(lineHeight / 2);
-            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end;${linePlaces} }
-                .view-lines:has(> .view-line:hover > span > &)::after { --button: --markdown-table-${id}-end; }`;
+            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end;${linePlaces} }`;
 
             // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
             const isClose = (textHeight: number) => textHeight < 1.2 * fontSize;
@@ -853,17 +852,25 @@ export function styleColumnButton(): string {
     return `display: var(--hovered, none); position: fixed; left: anchor(var(--table) right, -99999px); top: anchor(var(--start) top, -99999px); bottom: anchor(var(--end) bottom, -99999px); width: ${BUTTON_SIZE}px; ${paintButton('y')}`;
 }
 
-// The rules for both buttons. The button below a table, which adds a row, lies over the blank line there. In a blank line VS Code takes a click on anything that is in a line for a click on the blank line itself, so this button belongs to the element around all lines. It shows when the mouse comes from the table, whose rows give it a name from the picture of the last row (--button). With the mouse on the button it is on no line, so a change of the name that takes a day keeps it. A mouse that comes from below finds the blank line, where a click still puts the cursor. Both buttons are gone while something is dragged over them.
+// The rules that show the buttons of a table while the mouse is on one of its rows. They go with the CSS for the source of the table.
+export function styleHoveredTable(id: number, hasRowButton: boolean): string {
+    const lines = '.view-lines:has(> .view-line:hover > span > &)';
+    return `${lines}::before { --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end; }${hasRowButton ? ` ${lines}::after { --end: --markdown-table-${id}-end; }` : ''}`;
+}
+
+// The rules for both buttons. The button below a table, which adds a row, lies over the blank line there. In a blank line VS Code takes a click on anything that is in a line for a click on the blank line itself, so this button belongs to the element around all lines. It shows when the mouse comes from the table, whose rows give it a name from the picture of the last row (--end). With the mouse on the button it is on no line, so a change of the name that takes a day keeps it. A mouse that comes from below finds the blank line, where a click still puts the cursor. VS Code makes a row anew for each letter that is typed in it, and the mouse is on no line then until the next picture. So the button at the right edge is drawn a second time behind itself, in the same way as the other one, and the darker shade comes a little later. Both buttons are gone while something is dragged over them.
 export function styleButtons(column: string, row: string): string {
     return `.view-line > span > :is(${column}, ${row}):not(&) { font-size: var(--f) !important; }
         .view-line > span > ${column}:not(&) { position: absolute; left: var(--tail, var(--behind, auto)); }
         .view-line > span > ${row}:not(&) { position: absolute; left: var(--tail, auto); }
         .view-lines:not(&) ${column}:hover::after { background-color: ${mixShade(20)}; }
         .view-lines:active:not(&) ${column}:not(:hover)::after { display: none; }
-        .view-lines:hover:not(&)::after { content: ''; position: fixed; left: anchor(var(--button, --none) left, -99999px); top: anchor(var(--button, --none) bottom, -99999px); width: anchor-size(var(--button, --none) width, 0px); height: calc(round(down, 0.5lh, 1px) - 1px); transition: none; ${paintButton('x')} }
-        .view-lines:hover:not(:has(> .view-line:hover)):not(&)::after { background-color: ${mixShade(20)}; transition: --button 0s 99999s allow-discrete; }
+        .view-lines:hover:not(&)::before { content: ''; position: fixed; left: anchor(var(--table, --none) right, -99999px); top: anchor(var(--start, --none) top, -99999px); bottom: anchor(var(--end, --none) bottom, -99999px); width: ${BUTTON_SIZE}px; ${paintButton('y')} pointer-events: none; transition: none; }
+        .view-lines:hover:not(&)::after { content: ''; position: fixed; left: anchor(var(--end, --none) left, -99999px); top: anchor(var(--end, --none) bottom, -99999px); width: anchor-size(var(--end, --none) width, 0px); height: calc(round(down, 0.5lh, 1px) - 1px); transition: none; ${paintButton('x')} }
+        .view-lines:hover:not(:has(> .view-line:hover)):not(&)::before { transition: --table 0s 99999s allow-discrete, --start 0s 99999s allow-discrete, --end 0s 99999s allow-discrete; }
+        .view-lines:hover:not(:has(> .view-line:hover)):not(&)::after { background-color: ${mixShade(20)}; transition: --end 0s 99999s allow-discrete, background-color 0s 50ms; }
         .view-lines:active:not(:has(> .view-line:active)):not(&) ${row}::before { display: block; }
-        .view-lines:active:has(> .view-line:active):not(&)::after { display: none; }`;
+        .view-lines:active:has(> .view-line:active):not(:has(${column}:active)):not(&)::before, .view-lines:active:has(> .view-line:active):not(:has(${column}:active)):not(&)::after { display: none; }`;
 }
 
 // For a click on the button below a table, VS Code looks for the cursor in the middle of the line that the mouse is on. While the button is down, a box one pixel tall is there, which belongs to the end of the last row.
@@ -872,9 +879,9 @@ export function styleRowButton(): string {
 }
 
 const mixShade = (percent: number) => `color-mix(in srgb, var(--vscode-editor-foreground) ${percent}%, var(--vscode-editor-background))`;
-// A button has a plus in its middle, and one more at every 400 pixels, because it can be longer than the window.
+// A button has a plus in its middle, and more of them at equal distances, because only a part of it can be in view.
 const paintButton = (axis: 'x' | 'y') => {
-    const strokes = [[7, 1], [1, 7]].map(([length, width]) => `linear-gradient(${axis === 'x' ? 90 : 0}deg, transparent calc(50% - ${length / 2}px), var(--vscode-editor-foreground) 0 calc(50% + ${length / 2}px), transparent 0) center / ${axis === 'x' ? `400px ${width}px` : `${width}px 400px`} repeat-${axis}`);
+    const strokes = [[7, 1], [1, 7]].map(([length, width]) => `linear-gradient(${axis === 'x' ? 90 : 0}deg, transparent calc(50% - ${length / 2}px), var(--vscode-editor-foreground) 0 calc(50% + ${length / 2}px), transparent 0) center / ${axis === 'x' ? `400px ${width}px` : `${width}px 200px`} repeat-${axis}`);
     return `z-index: 5; pointer-events: auto; cursor: pointer; background: ${strokes.join()} ${mixShade(8)};`;
 };
 
