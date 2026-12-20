@@ -440,7 +440,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const positions = cells.map((content) => (content?.units ?? []).reduce((sums, { width }) => [...sums, sums.at(-1)! + width], [0]));
                 const lastCell = cells.filter(Boolean).length - 1;
                 const bucketPlaces: (string | undefined)[] = [];
-                // VS Code takes a click to the nearest place that it can measure. The place in front of the last pipe, where the text can end, is for clicks in the cell, and the one behind the pipe stands for a button. Where no space is between the two, both measure the same, so that a click on either stays where it is.
+                // VS Code takes a click to the nearest place that it can measure. The place in front of the last pipe, where the text can end, is for clicks in the cell, and the one behind the pipe stands for a button. Where no space is between the two, both measure the same, so that a click on either stays where it is. Behind a hidden symbol, the place where the text can end measures a little further left, so there the one for the button is 2 pixels to the left as well.
                 const tails: (string | undefined)[] = [];
                 const isTight = lastCell >= 0 && cells[lastCell]!.span.to === table.rows[row].cells[lastCell].room.to;
                 // The cursors of the row, each in front of a unit of its cell, and where the picture of the cursors draws them at each width: as far below the top of the lines of the row as top says, and as far above their bottom as bottom says.
@@ -496,7 +496,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     if (isTight) {
                         const { units } = cells[lastCell]!;
                         const { start, end, shift } = units.length > 0 ? measureLine(lastCell, findLine(lastCell, units.length - 1)) : { start: 0, end: 0, shift: 0 };
-                        tails[i] = `--tail: calc(${indent + widths.slice(0, lastCell).reduce((sum, width) => sum + width + padding, 0) + padding / 2 + shift + positions[lastCell][end] - positions[lastCell][start]}ch + ${lastCell + 1}px);`;
+                        tails[i] = `--tail: calc(${indent + widths.slice(0, lastCell).reduce((sum, width) => sum + width + padding, 0) + padding / 2 + shift + positions[lastCell][end] - positions[lastCell][start]}ch + ${lastCell + (units.length > 0 && units.at(-1)!.end < cells[lastCell]!.span.to ? -1 : 1)}px);`;
                     }
                     caretSpots[i] = carets.map(({ column, slot }) => {
                         const line = findLine(column, slot);
