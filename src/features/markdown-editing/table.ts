@@ -264,11 +264,12 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px;${linePlaces} }`;
 
             // Where the text of a row starts below the top of the row. The text is in the middle of its row. The first row has a line above it, and every row has one below.
+            // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
+            const isClose = (textHeight: number) => textHeight < 1.2 * fontSize;
             const findTextTop = ({ heights, lines, lineHeight: textHeight }: TableLayout, row: number) => {
                 const top = row === 0 ? 1 : 0;
                 const free = heights[row] - top - 1 - lines[row] * textHeight;
-                // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
-                return top + (free < 1 && textHeight < 1.2 * fontSize ? -1 : Math.floor(free / 2));
+                return top + (free < 1 && isClose(textHeight) ? -1 : Math.floor(free / 2));
             };
             const findPlainTop = (layout: TableLayout) => Math.floor((lineHeight - 1 - layout.lineHeight) / 2);
             const readRow = remember((row) => {
@@ -283,13 +284,13 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const breaks = cells.map((_content, column) => new Map([...new Set(starts.flatMap((columns) => columns?.[column].slice(1) ?? []))].map((unit) => [unit, `b${row}-${column}-${unit}`])));
                 // A cell that a selection takes all of on its way to another cell is selected as a whole.
                 const isSelected = cells.map((content) => Boolean(content) && marks.some(({ from, to }) => from < to && from <= content!.span.from && to >= content!.span.to && (from < content!.cell.room.from || to > content!.cell.room.to)));
-                const html = cells.map((content, column) => `<div class="cell${isSelected[column] ? ' all' : ''}"><div class="text" style="text-align: ${alignments[column]}">${content ? writeCell(content, breaks[column], isSelected[column]) : ''}</div></div>`).join('');
+                const html = cells.map((content, column) => `<div class="cell${isSelected[column] ? ' all' : ''}"><div class="text${content?.units.length === 1 ? ' lone' : ''}" style="text-align: ${alignments[column]}">${content ? writeCell(content, breaks[column], isSelected[column]) : ''}</div></div>`).join('');
                 // The rules for the row at one width. A row of one line with its text in the middle needs none. The browser looks up a rule by the classes in its selector but not by those in an :is(), which it would try on every element.
                 const writeRules = (bucket: number) => {
                     const layout = buckets[bucket].layout!;
                     const top = findTextTop(layout, row) - (row === 0 ? 1 : 0);
                     const broken = starts[bucket]!.flatMap((lines, column) => lines.slice(1).map((unit) => `.${breaks[column].get(unit)}`));
-                    return `${layout.heights[row] === lineHeight && top === findPlainTop(layout) ? '' : ` .r${row} { height: ${layout.heights[row]}px; --top: ${Math.max(0, top)}px;${top < 0 ? ` .text { margin-top: ${top}px; }` : ''} }`}${broken.length > 0 ? ` ${broken.join()} { display: block; &.gap { display: inline-block; width: 0; } }` : ''}`;
+                    return `${layout.heights[row] === lineHeight && top === findPlainTop(layout) ? '' : ` .r${row} { height: ${layout.heights[row]}px; --top: ${Math.max(0, top)}px; --tall: ${layout.heights[row] - Math.max(0, top) - (row === 0 ? 4 : 3)}px;${top < 0 ? ` .text { margin-top: ${top}px; }` : ''} }`}${broken.length > 0 ? ` ${broken.join()} { display: block; &.gap { display: inline-block; width: 0; } }` : ''}`;
                 };
                 // The text of a cell is cut into pieces at every unit that starts a line at some width, so a piece stays on one line at every width.
                 const pieces = breaks.map((units) => [0, ...[...units.keys()].sort((a, b) => a - b)]);
@@ -313,6 +314,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 .mark { position: absolute; top: 1px; padding-top: var(--top); font-weight: normal; color: ${muted}; }
                 .cell { border-left: 1px solid ${line}; padding: var(--top) var(--space) 0; overflow: hidden; }
                 .text { white-space: pre; }
+                .text:not(.lone) { --tall: var(--room); }
                 .code { background: color-mix(in srgb, ${foreground} 8%, transparent); border-radius: 3px; }
                 .all, .sel { background: ${selection}; }
                 .sel { display: inline-block; }
@@ -344,7 +346,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     while (layout.tops[to + 1] < spans[i]!.bottom) to++;
                 }
                 const shown = contents.slice(from, to + 1).map((_cells, i) => readRow(from + i));
-                const layouts = writeLimits(mergeBuckets(buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - 1}px; --top: ${findPlainTop(layout)}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`), limitPage));
+                const layouts = writeLimits(mergeBuckets(buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - (isClose(layout.lineHeight) ? 2 : 1)}px; --top: ${findPlainTop(layout)}px; --tall: ${lineHeight - findPlainTop(layout) - 3}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`), limitPage));
                 const body = `<style>${escapeXml(style + layouts)}</style><div class="page"><div class="band">${bars}<div class="table">${from === 0 ? listMarks : ''}${shown.map(({ html }) => html).join('')}</div></div></div>`;
                 // While the editor is not the place that keys go to, a selection is pale.
                 const away = shown.some(({ hasSelection }) => hasSelection) ? ` .view-overlays:not(.focused) & { background-image: ${encode(body, 'class="away"')}; }` : '';
@@ -606,9 +608,10 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     // A column is about 0.6 em in the fonts people use for code. A formula that is taller than a line shrinks to it. One that is a little wider than its columns reaches over them by up to 0.15 columns on each side, such as a single letter, or shrinks to them, which leaves less empty space next to it.
                     const wanted = Math.min(1, metrics.lineHeight / metrics.fontSize / height) * width / 0.6;
                     const columns = Math.ceil(Math.min(wanted * 0.95, wanted - 0.3));
-                    const size = `min(1em, var(--room) / ${height}, ${columns + 0.3}ch / ${width})`;
-                    // A row cuts off what hangs out of it, so a formula that reaches far above or below its line moves into the row. The middle of a line is about 0.35 em above the bottom of its letters.
-                    const top = `max(${height - depth} * ${size} - var(--room) / 2 - 0.35em, min(0px, var(--room) / 2 - 0.35em - ${depth} * ${size}))`;
+                    const size = `min(1em, var(--tall) / ${height}, ${columns + 0.3}ch / ${width})`;
+                    // A row cuts off what hangs out of it, so a formula that reaches far above or below its line moves into the row. A formula that is alone in its cell can take all of the row below the top of its line, and one with text around it only its line. The middle of a line is about 0.35 em above the bottom of its letters, and browsers round that down.
+                    const middle = '(0.35em - 0.5px)';
+                    const top = `max(${height - depth} * ${size} - var(--room) / 2 - ${middle}, min(0px, var(--tall) - var(--room) / 2 - ${middle} - ${depth} * ${size}))`;
                     units.push({ at: start, end: formulaMarkup!.to, width: columns, target: 'halves', html: `<b style="width: ${columns}ch; position: relative; top: ${top}"><span style="font-size: ${size}; ${escapeXml(css)} max-width: none; margin-left: -1em; margin-right: -1em;"></span></b>`, css: '', isCode: false });
                     continue;
                 }
