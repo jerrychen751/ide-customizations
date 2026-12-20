@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { collectMarkup, listTables, type Markup, type Span, type Table } from './markup.ts';
 import { applyEdits, canStartCell, type CellPlace, type Edit, findCell, findColumnGoal, findEdges, findGoal, findHeldTable, findLineEnd, findPadding, fitEdit, guardPipe, hasOuterPipe, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readPrefix, readSheet, type RowGoal, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from './table-cursor.ts';
-import { measureCharacter } from './table-layout.ts';
+import { findLineStarts, measureCharacter } from './table-layout.ts';
 
 interface TableKeys extends vscode.Disposable {
     // The tables that show as they are written, because the user asked to edit one of them that way.
@@ -793,9 +793,15 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
                 const offset = snap(active, !isClick && cameFrom?.line === active.line ? Math.sign(active.character - cameFrom.character) as -1 | 0 | 1 : 0);
                 return { anchor: offset, active: offset };
             }
-            const [anchorNow, activeNow] = [document.offsetAt(selection.anchor), entered ?? document.offsetAt(active)];
-            // A drag over the numbers of lines goes on from the cell that the first line was snapped to. It ends at the start of a line, or at the end of the file.
-            const lines = isHeld && (active.character === 0 || active.isEqual(document.lineAt(document.lineCount - 1).range.end)) ? pressed!.lines : undefined;
+            const anchorNow = document.offsetAt(selection.anchor);
+            let activeNow = entered ?? document.offsetAt(active);
+            // A drag over the numbers of lines goes on from the cell that the first line was snapped to. It ends at the start of a line of the editor, which can be in the middle of a long row, or at the end of the file. It takes in the whole row.
+            let lines = isHeld && (active.character === 0 || active.isEqual(document.lineAt(document.lineCount - 1).range.end)) ? pressed!.lines : undefined;
+            if (isHeld && !lines && pressed!.lines && (activeNow < pressed!.lines.from || activeNow > pressed!.lines.to) && findTable(active) && findLineStarts(document.lineAt(active.line).text, 10, Number(editor.options.tabSize))[active.character]) {
+                lines = pressed!.lines;
+                const { range, rangeIncludingLineBreak } = document.lineAt(active.line);
+                activeNow = document.offsetAt(activeNow < lines.from ? range.start : rangeIncludingLineBreak.end);
+            }
             const anchor = !lines ? anchorNow : activeNow <= lines.from ? lines.to : lines.from;
             const isReversed = anchor > activeNow;
             const [first, last] = [Math.min(anchor, activeNow), Math.max(anchor, activeNow)];
