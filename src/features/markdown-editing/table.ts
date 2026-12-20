@@ -63,8 +63,8 @@ export interface DrawnTable {
     source: string;
     columns: ColumnWidths[];
     drawRow: (row: number) => DrawnRow;
-    // The rule that gives up to PART_SIZE rows the picture that they share.
-    drawPart: (part: number) => string;
+    // The rules that give up to PART_SIZE rows the pictures that they share.
+    drawPart: (part: number) => string[];
 }
 
 // How thick the buttons at the edges of a table are, in pixels.
@@ -106,6 +106,8 @@ interface Bucket {
 export function createTableRenderer({ foreground, background, link, muted, cursor, selection, inactiveSelection, highlight }: { link: string; muted: string; cursor: string; selection: string; inactiveSelection: string } & Pick<CodeHighlighter, 'foreground' | 'background' | 'highlight'>): TableRenderer {
     // The narrowest and the widest editor that a table has a layout for.
     const [minColumns, maxColumns] = [10, 500];
+    // Each picture of the table is for the widths of the editor from one of these up to the next. The browser draws only the picture for the width that it has, so a letter that changes the columns at other widths alone costs it nothing.
+    const pictureWidths = [minColumns, 26, 42, 58, 74, 90, 110, 135, 165, 205, 255];
     const segmenter = new Intl.Segmenter();
     const cache = new Map<string, { size: number; table: DrawnTable }>();
     let cacheSize = 0;
@@ -145,9 +147,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     return drawn;
                 }),
                 drawPart: remember((part) => {
-                    const rule = drawPart(part);
-                    count(rule.length);
-                    return rule;
+                    const rules = drawPart(part);
+                    count(rules.join('').length);
+                    return rules;
                 }),
             },
         };
@@ -276,7 +278,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const before = isBeforeWide && marks.length > 0 ? widenForTyping(counts, widthsBefore!) : widthsBefore;
                 // The widths from before need the room that they were planned for, which can be more than the step.
                 const planned = columns < widestColumns ? Math.max(steps.filter((step) => step <= columns).at(-1)!, before?.isWide ? 0 : before?.planned ?? 0) : widestColumns;
-                if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns) continue;
+                if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns && !pictureWidths.includes(columns)) continue;
                 // A table that was wider than the editor stays as it was while the user types in it. Where all of a table fits, each column is as wide as its text.
                 let layout = isBeforeWide && marks.length > 0 ? keepLayout(counts, before!.planned, before!) ?? keepLayout(counts, before!.planned, before!, CLOSEST_LINES) : undefined;
                 let [isKept, isWide, size] = [Boolean(layout), Boolean(layout), layout ? before!.planned : planned];
@@ -325,7 +327,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             // VS Code scrolls sideways as far as its widest line reaches. The text in a line is as wide as the line with its padding, and the rules that ask the line for its width see it without. VS Code also scrolls to the place of a click, and a click on a button of the table is one on the end of a row, so that end is next to the right edge of the table (--behind).
             const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout, isWide }) => (layout ? `--d: block; --i: inline;${isWide ? ` --behind: calc(${writeRight(layout)} - 30px); box-sizing: content-box; padding-right: calc(${writeWidth(layout)} - 100cqw);` : ''}` : undefined))));
             const half = Math.floor(lineHeight / 2);
-            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end;${linePlaces} }`;
+            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { anchor-name: --markdown-line; --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end;${linePlaces} }`;
 
             // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
             const isClose = (textHeight: number) => textHeight < 1.2 * fontSize;
@@ -348,7 +350,17 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const breaks = cells.map((_content, column) => new Map([...new Set(starts.flatMap((columns) => columns?.[column].slice(1) ?? []))].map((unit) => [unit, `b${row}-${column}-${unit}`])));
                 // A cell that a selection takes all of on its way to another cell is selected as a whole.
                 const isSelected = cells.map((content) => Boolean(content) && marks.some(({ from, to }) => from < to && from <= content!.span.from && to >= content!.span.to && (from < content!.cell.room.from || to > content!.cell.room.to)));
-                const html = cells.map((content, column) => `<div class="cell${isSelected[column] ? ' all' : ''}"><div class="text${content?.units.length === 1 ? ' lone' : ''}" style="text-align: ${alignments[column]}">${content ? writeCell(content, breaks[column], isSelected[column]) : ''}</div></div>`).join('');
+                // The row in the picture for some of the buckets, with the line breaks of those alone. Most cells have the same breaks in many pictures.
+                const written = cells.map(() => new Map<string, string>());
+                const writeRow = (first: number, last: number) => {
+                    const html = cells.map((content, column) => {
+                        const used = new Set(starts.slice(first, last + 1).flatMap((columns) => columns?.[column].slice(1) ?? []));
+                        const key = [...used].join();
+                        if (!written[column].has(key)) written[column].set(key, `<div class="cell${isSelected[column] ? ' all' : ''}"><div class="text${content?.units.length === 1 ? ' lone' : ''}" style="text-align: ${alignments[column]}">${content ? writeCell(content, new Map([...breaks[column]].filter(([unit]) => used.has(unit))), isSelected[column]) : ''}</div></div>`);
+                        return written[column].get(key);
+                    });
+                    return `<div class="row r${row}">${html.join('')}</div>`;
+                };
                 // The rules for the row at one width. A row of one line with its text in the middle needs none. The browser looks up a rule by the classes in its selector but not by those in an :is(), which it would try on every element.
                 const writeRules = (bucket: number) => {
                     const layout = buckets[bucket].layout!;
@@ -358,7 +370,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 };
                 // The text of a cell is cut into pieces at every unit that starts a line at some width, so a piece stays on one line at every width.
                 const pieces = breaks.map((units) => [0, ...[...units.keys()].sort((a, b) => a - b)]);
-                return { html: `<div class="row r${row}">${html}</div>`, writeRules, starts, pieces, hasSelection: cells.some((content, column) => isSelected[column] || (content?.hasEnd && marks.some(({ from, to }) => from < to && from < content.cell.room.to && to > content.cell.room.from))) };
+                return { writeRow, writeRules, starts, pieces, hasSelection: cells.some((content, column) => isSelected[column] || (content?.hasEnd && marks.some(({ from, to }) => from < to && from < content.cell.room.to && to > content.cell.room.from))) };
             });
 
             const line = 'color-mix(in srgb, currentColor 30%, transparent)';
@@ -411,13 +423,21 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 }
                 const shown = contents.slice(from, to + 1).map((_cells, i) => readRow(from + i));
                 const height = sourceLines.slice(first, last + 1).flat().reduce((sum, lines) => sum + lines[minColumns - 1], 0) * lineHeight;
-                const layouts = writePage(buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - (isClose(layout.lineHeight) ? 2 : 1)}px; --top: ${findPlainTop(layout)}px; --tall: ${lineHeight - findPlainTop(layout) - 3}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`), height);
-                const body = `<style>${escapeXml(style + layouts)}</style><div class="page"><div class="band">${bars}<div class="table">${from === 0 ? listMarks : ''}${shown.map(({ html }) => html).join('')}</div></div></div>`;
-                // While the editor is not the place that keys go to, a selection is pale.
-                const away = shown.some(({ hasSelection }) => hasSelection) ? ` .view-overlays:not(.focused) & { background-image: ${encode(body, 'class="away"')}; }` : '';
+                const bucketRules = buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - (isClose(layout.lineHeight) ? 2 : 1)}px; --top: ${findPlainTop(layout)}px; --tall: ${lineHeight - findPlainTop(layout) - 3}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`);
+                const pictures = pictureWidths.flatMap((columns, k) => {
+                    const firstBucket = buckets.findIndex((bucket) => bucket.columns === columns);
+                    const lastBucket = k + 1 < pictureWidths.length ? buckets.findIndex((bucket) => bucket.columns === pictureWidths[k + 1]) - 1 : buckets.length - 1;
+                    // The first and the last bucket of a picture have no limit outward, so it is never empty.
+                    const rules = bucketRules.map((_rule, i) => bucketRules[Math.min(Math.max(i, firstBucket), lastBucket)]);
+                    if (!rules.some(Boolean)) return [];
+                    const body = `<style>${escapeXml(style + writePage(rules, height))}</style><div class="page"><div class="band">${bars}<div class="table">${from === 0 ? listMarks : ''}${shown.map(({ writeRow }) => writeRow(firstBucket, lastBucket)).join('')}</div></div></div>`;
+                    // While the editor is not the place that keys go to, a selection is pale.
+                    const away = shown.some(({ hasSelection }) => hasSelection) ? ` .view-overlays:not(.focused) & { background-image: ${encode(body, 'class="away"')}; }` : '';
+                    return [`.cdr:is(<part ${id} ${part}>):not(&) { @container ${limitEditor(firstBucket, lastBucket)} { background-image: ${encode(body, '')};${away} } }`];
+                });
                 // The lines of each row and the lines above it in the picture, which styleRowPicture reads. The picture is as tall as the rows can get, and the page in it fills only the lines that they take at its width.
                 const slices = writeLimits(mergeBuckets(buckets.map((bucket, i) => bucket.layout && `${bucket.counts.slice(first, last + 1).map((count, k) => `--o${k}: ${bucket.ends[first + k] - count - bucket.ends[first] + bucket.counts[first]}; --n${k}: ${count};`).join(' ')} --right: calc(${writeRight(bucket.layout)}); ${last === contents.length - 1 ? `--foot${last - first}: ${bucket.ends[last] * lineHeight - bucket.layout.tops[last] - bucket.layout.heights[last]}px;` : ''} ${growPicture(bucket, i)}`)));
-                return `.cdr:is(<part ${id} ${part}>):not(&) { --left: ${indent}ch;${last === contents.length - 1 ? ` --last${last - first}: --markdown-table-${id}-end;` : ''} background-image: ${encode(body, '')}; background-size: 100% calc(${height}px + var(--taller, 0px));${slices}${away} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`;
+                return [`.cdr:is(<part ${id} ${part}>):not(&) { --left: ${indent}ch;${last === contents.length - 1 ? ` --last${last - first}: --markdown-table-${id}-end;` : ''} background-size: 100% calc(${height}px + var(--taller, 0px));${slices} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`, ...pictures];
             };
 
             // A piece whose source is in this line of the editor as a whole, at every width of the bucket, and so in no other line of the row.
@@ -532,7 +552,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const last = Math.max(...spots.flatMap((bucket) => bucket ?? []).map((spot) => spot.top + spot.height));
                     const places = writePage(spots.map((bucket) => bucket?.map(({ top, left, height: caretHeight }, caret) => `.c${caret} { display: block; left: ${left}; top: ${top - first}px; height: ${caretHeight}px; }`).join(' ')), last - first);
                     const picture = encode(`<style>${escapeXml(caretStyle + places)}</style><div class="page">${carets.map((_caret, caret) => `<u class="c${caret}"></u>`).join('')}</div>`, 'style="height: 100%"');
-                    return `z-index: 2; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% calc(100% + var(--taller, 0px)) no-repeat;${writeLimits(mergeBuckets(buckets.map((bucket, i) => growPicture(bucket, i) || undefined)))} .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+                    return `z-index: 2; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% calc(100% + var(--taller, 0px)) no-repeat;${writeLimits(mergeBuckets(buckets.map((bucket, i) => growPicture(bucket, i) || undefined)))} .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` display: var(${nameAnchor(id, row, 'hidden')}, block);`}`;
                 };
 
                 const { from, to, lines } = table.rows[row];
@@ -607,11 +627,10 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                         if (last + 1 < next && next < units.length) addTarget(units[last + 1].at, units[next - 1].end, 'gap');
                     });
                 }
-                // The targets say where they are from the top of the lines of the row. The last line of the row is not moved there, so its targets start further up: styleLines makes that line one pixel tall and the others none, and a percent is of that height. The lines between the first and the last are tied to the pictures of the row (--at, --ab). They are in place while the mouse is on the row or a button of it is down, and while the row holds a cursor, whose place VS Code measures in its line: styleLines says how.
+                // The targets say where they are from the top of the lines of the row. The last line of the row is not moved there, so its targets start further up: styleLines makes that line one pixel tall and the others none, and a percent is of that height. The lines between the first and the last are tied to the pictures of the row (--at, --ab): styleLines says how.
                 const places = `--t: calc(var(--tt) - 100% * var(--n));${writeLimits(mergeBuckets(bucketPlaces))}${isTight ? ` .view-line:has(&) { ${writeLimits(mergeBuckets(tails))} }` : ''}`;
-                const lineStyle = `.view-line:has(&) { --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')};${cells.some((content) => content?.hasEnd) ? ' --place: fixed;' : ''} }
-                    .view-lines:has(> .view-line:hover > span > &) .view-line:has(> span > &) { --place: fixed; --hovered: block; }
-                    ${row > 0 && row === table.rows.length - 1 ? `.view-lines:has(> .view-line:hover > span > &) .view-line:has(> span > <row ${id} ${row - 1}>) { --hovered: block; }` : ''}`;
+                const lineStyle = `.view-line:has(&) { --at: ${nameAnchor(id, row, 'top')}; --ab: ${nameAnchor(id, row, 'bottom')}; }
+                    ${['&', ...(row > 0 && row === table.rows.length - 1 ? [`<row ${id} ${row - 1}>`] : [])].map((shown) => `.view-lines:has(> .view-line:hover > span > &) ${shown} ~ <button> { --hovered: block; }`).join(' ')}`;
                 return { places, lineStyle, carets: carets.length > 0 && narrowest ? { fromTop: drawCarets('top'), fromBottom: drawCarets('bottom'), drag: writeLimits(mergeBuckets(openLines).map(({ limit, value }) => ({ limit, value: `${value} { visibility: hidden; transition-delay: 60ms; }` }))) } : undefined, targets };
             };
             return { source, columns: columnsNow, drawRow, drawPart };
@@ -735,13 +754,11 @@ export function createTableRenderer({ foreground, background, link, muted, curso
 // The CSS for what is over the first or the last line of a row: the stretch of the picture of its part that lies over the lines of the row (--n), below the ones above it (--o). VS Code draws only what belongs to a line in view, so together the two keep the lines covered while one end of the row is scrolled out. Being in front covers the real cursor and the marks that a search leaves on the hidden source, and clicks pass through. The name is for the lines of the row that styleLines ties to the picture. A box over the cells has names for the buttons at the edges of the table, and ends above the space that the last row can leave free (--foot). Which row is the last one can change while its picture stays, so that comes from the rule for its part (--last).
 export function styleRowPicture(id: number, row: number, edge: 'top' | 'bottom', lineHeight: number): string {
     const [lines, above] = [`var(--n${row % PART_SIZE}, 0)`, `var(--o${row % PART_SIZE}, 0)`];
-    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat; &::after { content: ''; position: absolute; left: var(--left); top: 0; width: calc(var(--right) - var(--left)); bottom: var(--foot${row % PART_SIZE}, 0); anchor-name: --markdown-table-${id}, ${row === 0 ? `--markdown-table-${id}-start, ` : ''}var(--last${row % PART_SIZE}, --markdown-table-${id}); }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat; &::after { content: ''; position: absolute; left: var(--left); top: 0; width: calc(var(--right) - var(--left)); bottom: var(--foot${row % PART_SIZE}, 0); anchor-name: --markdown-table-${id}, ${row === 0 ? `--markdown-table-${id}-start, ` : ''}var(--last${row % PART_SIZE}, --markdown-table-${id}); }${edge === 'top' ? '' : ` display: var(${nameAnchor(id, row, 'hidden')}, block); .view-overlays:has(<top>):not(&) { ${nameAnchor(id, row, 'hidden')}: none; }`}`;
 }
 
-// Of two pictures that draw the same, the one from the last line of a row is there only while the one from its first line, <top>, is out of view.
-const HIDE_SECOND = '.view-overlays:has(<top>) & { display: none; }';
-
-function nameAnchor(id: number, row: number, edge: 'top' | 'bottom'): string {
+// The names of the two pictures of a row, and the name in which the layer of the pictures says that the second one is hidden. Of two pictures that draw the same, the one from the last line of a row is there only while the one from its first line, <top>, is out of view. A rule that starts at the layer and ends at a picture would make the browser check every picture again after each change of a line.
+function nameAnchor(id: number, row: number, edge: 'top' | 'bottom' | 'hidden'): string {
     return `--markdown-table-${id}-${row}-${edge}`;
 }
 
@@ -829,7 +846,7 @@ export function styleRowTarget(): string {
 }
 
 // The rules for the lines of the editor that hold a part of a drawn row, which name the targets for whole rows at the start and at the end of a row. The click targets of a row say where they are from the top of the lines of the row. A line has no height and its text no size, so that only the targets take room in it. Only the targets take clicks, and they are in front of the lines of the editor that they reach over. VS Code takes a click to the right of the end of a line as a click on that end, and a line wider than the editor would make the editor scroll sideways, so the line is as wide as the editor, or as the table where that is wider.
-// The first and the last line of a row stay where they are. No rule can say how far below the first line a line in between is, so such a line is tied to the pictures of the row (--at, --ab), which come before every line in the page: the browser ties a line only to what comes before it, and VS Code adds the lines that scroll into view behind all others. The picture of the first line puts such a line at the top of the lines of the row. Where the first line is out of view, the picture of the last line puts it on the last line. The last line and the lines on it are one pixel tall, by which their targets know to start further up. The browser lays a line that is tied this way out again whenever anything in the editor changes, so it is tied only while the row asks for it (--place), and far above the editor otherwise. It keeps its place from left to right there, because VS Code measures where each line starts when it draws the line, and remembers that.
+// The first and the last line of a row stay where they are. No rule can say how far below the first line a line in between is, so such a line is tied to the pictures of the row (--at, --ab), which come before every line in the page: the browser ties a line only to what comes before it, and VS Code adds the lines that scroll into view behind all others. The picture of the first line puts such a line at the top of the lines of the row. Where the first line is out of view, the picture of the last line puts it on the last line. The last line and the lines on it are one pixel tall, by which their targets know to start further up. While neither picture is there, the line is far above the editor. It keeps its place from left to right and its width there (--markdown-line is the line itself), because VS Code measures where each line starts when it draws the line, and scrolls sideways as far as the widest line in view.
 // The targets in the cells are in front of the targets for whole rows. A line in between is in front as a whole, and in front of its neighbors while the mouse is on a target in it. During a drag a target for a whole row would pull the selection to its end of the row, so only the one that the mouse went down on stays.
 // VS Code looks for the cursor in the middle of the line of the editor that the mouse is on, which can be half a line above or below the mouse and so on another target. So every line of the editor in a drawn table has a strip across that middle, in front of all targets, where VS Code finds nothing and looks under the mouse instead. The strip is one whole pixel tall, because VS Code looks at whole pixels and the browser at parts of one, and a thinner strip would be in the way for one and not for the other. With the mouse on the strip VS Code would find nothing there either, so a strip that the mouse goes down on is gone until the button is up, and a moment longer, while VS Code looks again. During a drag the browser does not say what the mouse is on, and a drag along a strip would select nothing. So a moment after the mouse went down, a strip close to the middle of the line of text with the cursor goes away, which the row of the cursor says in a rule of its own: the selection follows the mouse on every pixel of that line, and leaves it a few pixels late on one side. Near the edge of a line of text the strip stays, because the selection would leave the line half a line late.
 // In a row without outer pipes, the targets for the whole row stand between two letters, and VS Code measures the place between the letters on them. So they stand where the letters are drawn.
@@ -839,13 +856,11 @@ export function styleLines(rowStart: string, rowEnd: string): string {
             .view-line > span:not(&) { display: inline-block; width: 100%; height: 0; position: absolute !important; top: 0 !important; bottom: auto !important; left: 0; font-size: 0; line-height: 0; pointer-events: none; }
             .view-line > span:has(> ${rowEnd}):not(&) { height: 1px; }
             .view-line > span > ${edge}:not(&) { --at-x: var(--x, var(--next, 0px)); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); font-size: var(--f) !important; vertical-align: top; }
-            .view-line > span:not(:has(> ${edge})):not(&) { height: calc(1px - min(1px, anchor-size(var(--at) height, 0px))); position: var(--place, absolute) !important; top: anchor(var(--at) top, calc(anchor(var(--ab) bottom, -99999px) - var(--b))) !important; left: anchor(var(--at) left, anchor(var(--ab) left, 0px)); z-index: 2; }
-            @container style(--place: fixed) { .view-line > span:not(:has(> ${edge})):not(&) { width: anchor-size(var(--at) width, anchor-size(var(--ab) width, 100cqw)); } }
+            .view-line > span:not(:has(> ${edge})):not(&) { height: calc(1px - min(1px, anchor-size(var(--at) height, 0px))); position: fixed !important; top: anchor(var(--at) top, calc(anchor(var(--ab) bottom, -99999px) - var(--b))) !important; left: anchor(--markdown-line left, 0px); width: anchor-size(--markdown-line width, 100cqw); z-index: 2; }
             .view-line > span:not(:has(> ${edge})):has(> span:hover):not(&) { z-index: 3; }
             .view-line:not(&)::before { content: ''; position: absolute; left: 0; top: var(--m); width: 100%; height: 1px; z-index: 4; pointer-events: auto; transition: visibility 0s 1ms; }
             .view-line:active:not(:has(:active)):not(&)::before { visibility: hidden; transition-delay: 0s !important; }
         }
-        .view-lines:active > .view-line:not(&) { --place: fixed; }
         .view-lines:active:not(&) span${edge}:not(:hover)::after { display: none; }`;
 }
 

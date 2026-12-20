@@ -30,7 +30,7 @@ export interface Drawing {
     rowPictures: Map<string, { css: string; range: vscode.Range }>;
     carets: Map<string, { css: string; range: vscode.Range }>;
     // The rules for the pictures that the rows of a table share, by the table and the place of the picture in it.
-    parts: Map<string, string>;
+    parts: Map<string, string[]>;
     // The columns of each table, by its number and its header.
     columns: { number: number; header: string; widths: ColumnWidths[] }[];
     // The rows that no selection touches, with the text of their lines, and the version of the file and the line that they were drawn at.
@@ -387,8 +387,8 @@ function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; w
         rightMargin: scrollbarWidth + 2,
         findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
         // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
-        // What is in a line asks the line for the width. An older browser engine keeps the answer to every rule for as long as the element that it asked is there, so with the layer alone every key would take longer than the one before.
-        styleContainer: (layer, name = '&') => `${isWrapped ? styleWindow(name) : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }${layer === '.view-lines' ? ` .view-lines:has(${name}) > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; }` : ''}`,
+        // What is in a line asks the line for the width, which a rule for all lines makes a container where the layer says so (--lines). An older browser engine keeps the answer to every rule for as long as the element that it asked is there, so with the layer alone every key would take longer than the one before.
+        styleContainer: (layer, name = '&') => `${isWrapped ? styleWindow(name) : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''}${layer === '.view-lines' ? ' --lines: own;' : ''} }`,
         // VS Code draws a cursor of no width as two pixels.
         cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
         cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
