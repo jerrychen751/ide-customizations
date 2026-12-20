@@ -319,13 +319,12 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         const isOnlyTarget = atStart === '';
         addTo(drawing.markup, 'formula', { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(`${css} ${atStart}`) }, after: { contentText: '', ...injectCss(`${isOnlyTarget ? '' : css} ${atEnd}`) } } });
     }
-    // VS Code wraps a line by the width of its source, and many formulas are drawn wider than that. The formulas in such a line get smaller together until it fits.
+    // VS Code wraps a line by the width of its source, and many formulas are drawn wider than that. The formulas in such a line get smaller together until it fits. The large number keeps the text around them as it is. A rule for that text would be tried on every element of the editor, which makes typing slow.
     if (inlineFormulas.length > 0 && isWrapped) {
         drawing.lineRules.push(`
             ${metrics.styleContainer('.view-lines', '<formula>')}
             .view-line > span:has(> <formula>):not(&) { display: inline-flex; align-items: baseline; height: 1lh; max-width: calc(100cqw - ${metrics.rightMargin}px); }
-            .view-line > span:has(> <formula>) > :not(&) { flex: none; }
-            .view-line > span > <formula>:not(&) { flex: 0 1 auto; }`);
+            .view-line > span > <formula>:not(&) { flex: 0 1000000 auto; }`);
     }
     for (let i = 0; i < hidden.length; i++) {
         let { from, to } = hidden[i];
