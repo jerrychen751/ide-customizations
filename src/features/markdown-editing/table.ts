@@ -298,7 +298,6 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             }
             // The widths of the editor that a bucket is for, as the page in the picture sees them and as the lines of the editor do.
             const limitWidth = (first: number, last: number, margins: string) => [first > 0 && `(width >= ${writeWidthLimit(buckets[first].columns, margins)})`, last + 1 < buckets.length && `(width < ${writeWidthLimit(buckets[last + 1].columns, margins)})`].filter(Boolean).join(' and ') || '(width >= 0px)';
-            const limitPage = (first: number, last: number) => limitWidth(first, last, `- ${indent}ch`);
             const limitEditor = (first: number, last: number) => limitWidth(first, last, `+ ${rightMargin}px`);
             // The buckets next to each other that have the same value, as one stretch of widths each.
             const mergeBuckets = (values: (string | undefined)[], limit = limitEditor) => values.flatMap((value, first) => {
@@ -314,7 +313,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             // The page in a picture sees the width of the editor only where the table fits into it. A wider table has a wider picture, which tells the page its bucket by its height instead: it is taller by 8 pixels for each bucket.
             const growPicture = ({ layout, isWide }: Bucket, bucket: number) => (isWide ? `--wide: ${writeWidth(layout!)}; --taller: ${8 * (bucket + 1)}px;` : '');
             const writePage = (rules: (string | undefined)[], height: number) => {
-                const fitting = writeLimits(mergeBuckets(rules.map((rule, i) => (buckets[i].isWide ? undefined : rule)), limitPage));
+                const fitting = writeLimits(mergeBuckets(rules.map((rule, i) => (buckets[i].isWide ? undefined : rule)), (first, last) => limitWidth(first, last, `- ${indent}ch`)));
                 const wide = mergeBuckets(rules.map((rule, i) => (buckets[i].isWide ? rule : undefined)), (first, last) => `(height >= ${height + 8 * first + 4}px) and (height < ${height + 8 * last + 12}px)`);
                 return wide.length === 0 ? fitting : `@media (height < ${height + 4}px) {${fitting} }${wide.map(({ limit, value }) => ` @media ${limit} { ${value} }`).join('')}`;
             };
