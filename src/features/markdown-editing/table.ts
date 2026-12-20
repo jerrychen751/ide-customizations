@@ -52,6 +52,7 @@ export interface ColumnWidths {
     isWide: boolean;
     widths: number[];
     padding: number;
+    lineHeight: number;
     longestWords: number[];
 }
 
@@ -208,6 +209,24 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const isKeeping = findRoom(columns) >= countFrameColumns(alignments.length, before.padding, fontSize) + before.widths.reduce((sum, width) => sum + width, 0) && before.widths.length === alignments.length && before.widths.every((width, column) => width >= longestWords[column] || (before.longestWords[column] >= longestWords[column] && width >= wholeWords[column]));
                 return isKeeping ? layoutTable((all) => widenColumns(before.widths, all, linesAtRest, cellLines, longestWords), cellLines, counts, findRoom(columns), fontSize, lineHeight, overhang, [before.padding], closest) : undefined;
             };
+            // A table that is wider than the editor has room on its right. So while the user types, the column with the cursor gets wider before the lines move closer together or a word is cut.
+            const widenForTyping = (counts: number[], before: ColumnWidths): ColumnWidths => {
+                const column = contents.map((cells) => cells.findIndex((content) => content && marks.some(({ active }) => content.cell.room.from <= active && active <= content.cell.room.to))).find((index) => index >= 0);
+                if (column === undefined || before.widths.length !== alignments.length) return before;
+                const replace = (width: number) => before.widths.map((other, i) => (i === column ? width : other));
+                const isEnough = (width: number) => (layoutTable(() => replace(width), linesAtRest, counts, 0, fontSize, lineHeight, overhang, [before.padding], CLOSEST_LINES)?.lineHeight ?? 0) >= before.lineHeight;
+                let least = Math.max(before.widths[column], wholeWordsIfWide[column]);
+                let most = Math.max(least, widthsAtRest[column]);
+                while (least < most) {
+                    const middle = Math.floor((least + most) / 2);
+                    if (isEnough(middle)) most = middle;
+                    else least = middle + 1;
+                }
+                if (least === before.widths[column] || !isEnough(least)) return before;
+                // A change of the widths draws the whole table anew, so the column gets room for the next letters too.
+                const width = least + 10;
+                return { ...before, widths: replace(width), planned: before.planned + width - before.widths[column], longestWords: before.longestWords.map((length, i) => (i === column ? Math.max(length, longestWords[column]) : length)) };
+            };
             // The layout by the first of the plans whose text fits, with every word whole that is not too long for that.
             const planLayout = (counts: number[], columns: number, plans: number[], closest?: number, isWide = false) => {
                 for (const read of isAtRest ? [readPlan] : [readPlan, readPlanNow]) {
@@ -251,12 +270,13 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const wrapColumn = findWrapColumn(columns);
                 const counts = sourceLines.map((lines) => lines.reduce((sum, line) => sum + (line[wrapColumn - 1] ?? 1), 0));
                 const previous = buckets.at(-1);
-                const before = columnsBefore.filter(({ from }) => from <= columns).at(-1);
+                const widthsBefore = columnsBefore.filter(({ from }) => from <= columns).at(-1);
+                const isBeforeWide = columns < widestColumns && Boolean(widthsBefore?.isWide);
+                const before = isBeforeWide && marks.length > 0 ? widenForTyping(counts, widthsBefore!) : widthsBefore;
                 // The widths from before need the room that they were planned for, which can be more than the step.
                 const planned = columns < widestColumns ? Math.max(steps.filter((step) => step <= columns).at(-1)!, before?.isWide ? 0 : before?.planned ?? 0) : widestColumns;
                 if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns) continue;
                 // A table that was wider than the editor stays as it was while the user types in it. Where all of a table fits, each column is as wide as its text.
-                const isBeforeWide = columns < widestColumns && Boolean(before?.isWide);
                 let layout = isBeforeWide && marks.length > 0 ? keepLayout(counts, before!.planned, before!) ?? keepLayout(counts, before!.planned, before!, CLOSEST_LINES) : undefined;
                 let [isKept, isWide, size] = [Boolean(layout), Boolean(layout), layout ? before!.planned : planned];
                 // Lines that are very close are for an editor with such lines, where no text fits otherwise.
@@ -271,8 +291,8 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const widths = layout ? `${layout.padding} ${layout.widths.join(' ')}` : '';
                 if (!shapes.has(widths)) shapes.set(widths, buckets.length);
                 // Columns that are wider only while symbols show in a cell count as they were.
-                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords, planned: size, isWide } : before;
-                if (chosen && JSON.stringify([chosen.padding, chosen.widths]) !== JSON.stringify([columnsNow.at(-1)?.padding, columnsNow.at(-1)?.widths])) columnsNow.push({ ...chosen, from: columns });
+                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, lineHeight: layout.lineHeight, longestWords, planned: size, isWide } : before;
+                if (chosen && JSON.stringify([chosen.padding, chosen.lineHeight, chosen.widths]) !== JSON.stringify([columnsNow.at(-1)?.padding, columnsNow.at(-1)?.lineHeight, columnsNow.at(-1)?.widths])) columnsNow.push({ ...chosen, from: columns });
                 buckets.push({ columns, planned, isWide, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
             }
             // The widths of the editor that a bucket is for, as the page in the picture sees them and as the lines of the editor do.
