@@ -411,14 +411,19 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             });
             const isWhole = rows.length === table.rows.length;
             const isPart = touching.every(({ from, to }) => from >= lines.from && to <= lines.to);
-            if (isDeleting && isPart && covered.length === 1 && (isWhole || rows.at(-1)! > 0)) {
+            const last = rows.at(-1)!;
+            const isFromAbove = rows[0] === 0 && !isWhole && covered[0].from < lines.from;
+            if (isDeleting && covered.length === 1 && (isPart ? last > 0 || isWhole : isFromAbove)) {
                 // A table cannot be without its header, so the header stays when only some of the other rows go.
-                const plan = planRemoval(text, table, { from: isWhole ? 0 : Math.max(rows[0], 1), to: rows.at(-1)! });
-                const place = findCell([table], document.offsetAt(editor.selection.active));
-                const next = rows.at(-1)! + 1;
-                const goal = place && !isWhole ? findGoal(text, table, table.rows[next] ? next : rows[0] - 1, readGoal(text, place, document.offsetAt(editor.selection.active))) : undefined;
-                const active = goal === undefined ? plan.selections[0].active : goal - (table.rows[next] ? plan.edits[0].to - plan.edits[0].from : 0);
-                return aimAt(editor, text, tables, { ...plan, selections: [{ anchor: active, active }], isOwnStep: true });
+                const removal = last > 0 || isWhole ? planRemoval(text, table, { from: isWhole ? 0 : Math.max(rows[0], 1), to: last }) : undefined;
+                const above = isFromAbove ? [{ from: document.offsetAt(new vscode.Position(covered[0].from, 0)), to: document.offsetAt(new vscode.Position(lines.from, 0)), text: '' }] : [];
+                const edits = [...above, ...removal?.edits ?? []];
+                const offset = document.offsetAt(editor.selection.active);
+                const place = isWhole ? undefined : findCell([table], offset);
+                const next = last > 0 && table.rows[last + 1] ? last + 1 : Math.max(rows[0] - 1, 0);
+                const goal = place ? findGoal(text, table, next, readGoal(text, place, offset)) : isFromAbove ? table.rows[0].cells[0].from : undefined;
+                const active = goal === undefined ? removal!.selections[0].active : edits.reduce((sum, { from, to }) => (from < goal ? sum - to + from : sum), goal);
+                return aimAt(editor, text, tables, { edits, selections: [{ anchor: active, active }], isOwnStep: true });
             }
             // Rows cannot move or be copied together with lines from outside of the table.
             if (isDeleting ? rows[0] === 0 && !isWhole : isWhole && covered.length === 1 ? covered[0].from > lines.from || covered[0].to < lines.to : !isPart || rows[0] === 0 || (rows[0] === 1 && isUp) || (rows.at(-1) === table.rows.length - 1 && command.endsWith('moveLinesDownAction'))) return;
