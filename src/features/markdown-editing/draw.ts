@@ -32,8 +32,8 @@ export interface Drawing {
     parts: Map<string, string>;
     // The columns of each table, by its number and its header.
     columns: { number: number; header: string; widths: ColumnWidths[] }[];
-    // The rows that no selection touches, with the text of their lines.
-    rowsAtRest: Map<string, { text: string; drawn: DrawnRow }>;
+    // The rows that no selection touches, with the text of their lines, and the version of the file and the line that they were drawn at.
+    rowsAtRest: Map<string, { text: string; drawn: DrawnRow; version: number; line: number }>;
     targets: Map<string, vscode.DecorationOptions[]>;
     rowTargets: { starts: vscode.DecorationOptions[]; ends: vscode.DecorationOptions[] };
     // The rules for the lines of the editor, for a drag over them and for the formulas in them.
@@ -197,7 +197,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             drawing.rowPictures.set(`${key} top`, { css: styleRowPicture(number, index, 'top', metrics.lineHeight), range: firstCharacter });
             drawing.rowPictures.set(`${key} bottom`, { css: styleRowPicture(number, index, 'bottom', metrics.lineHeight), range: lastCharacter });
 
-            // A letter typed in one row changes the pictures and the click targets of most rows at some width of the editor. So while the user types, a picture out of view stays as it is, and a row at rest keeps the targets that it was drawn with, because VS Code builds every line anew whose targets move. A click finds them where the row was until the drawing after the typing.
+            // A letter typed in one row changes the pictures and the click targets of most rows at some width of the editor. So while the user types, a picture out of view stays as it is, and a row at rest keeps the targets that it was drawn with, because VS Code builds every line anew whose targets move. A click finds them where the row was until it is drawn after the typing.
             const part = Math.floor(index / PART_SIZE);
             const partKey = `${number} ${part}`;
             if (!drawing.parts.has(partKey)) {
@@ -210,7 +210,8 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             const isAtRest = ![...cursors, ...selections.map(({ anchor, active }) => ({ from: Math.min(anchor, active), to: Math.max(anchor, active) }))].some((selection) => isTouching(selection, { from: lineFrom, to: markup.to }));
             const hasTargets = isTouching(markup, targetWindow);
             const before = isAtRest ? typing?.rowsAtRest.get(key) : undefined;
-            const row = !hasTargets && isAtRest ? undefined : before?.text === rowText ? before.drawn : drawnTable.drawRow(index);
+            const isKept = before?.text === rowText;
+            const row = !hasTargets && isAtRest ? undefined : isKept ? before.drawn : drawnTable.drawRow(index);
             drawing.rowSources.set(key, { places: hasTargets ? row!.places : '', lineStyle: hasTargets ? row!.lineStyle : '', range });
             if (row?.carets) {
                 drawing.carets.set(`${key} carets top`, { css: row.carets.fromTop, range: firstCharacter });
@@ -218,7 +219,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
                 if (row.carets.drag) drawing.lineRules.push(row.carets.drag);
             }
             if (!hasTargets) continue;
-            if (isAtRest) drawing.rowsAtRest.set(key, { text: rowText, drawn: row! });
+            if (isAtRest) drawing.rowsAtRest.set(key, isKept ? before : { text: rowText, drawn: row!, version: document.version, line: range.start.line });
             for (const { from, to, key: kind } of row!.targets) addTo(drawing.targets, kind, { range: toRange({ from: markup.from + from, to: markup.from + to }) });
             // One character inside the row, where an element without text gets the CSS of the row: at the very ends it does not.
             drawing.rowTargets.starts.push({ range: toRange({ from: markup.from + 1, to: markup.from + 1 }) });

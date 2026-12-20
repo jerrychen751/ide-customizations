@@ -220,6 +220,19 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             }
         });
     };
+    // Draws the rows of tables that stayed as they were during the typing, from the cursor outward. VS Code takes a few milliseconds for each of them, so the next key comes between two small groups of rows and does not wait for all of them.
+    const finishTyping = () => {
+        typingTimer = undefined;
+        for (const editor of vscode.window.visibleTextEditors) {
+            const { rowsAtRest } = drawn.get(editor) ?? {};
+            if (!rowsAtRest) continue;
+            const measureDistance = ({ line }: { line: number }) => Math.abs(line - editor.selection.active.line);
+            const old = [...rowsAtRest].filter(([, { version }]) => version !== editor.document.version).sort(([, a], [, b]) => measureDistance(a) - measureDistance(b));
+            for (const [key] of old.slice(0, 8)) rowsAtRest.delete(key);
+            if (old.length > 8) typingTimer ??= setTimeout(finishTyping, 70);
+        }
+        scheduleDraw();
+    };
     const renderers: Renderers = { locateImage: createImageLocator(scheduleDraw) };
     const tableKeys = registerTableKeys(parseDocument, () => Boolean(renderers.renderTable), scheduleDraw);
 
@@ -333,12 +346,9 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                     edits.lines = { from: Math.min(edits.lines.from, start.line), to: Math.max(edits.lines.to, end.line) };
                 }
             }
-            // For a moment after an edit, the rows of a table that the edit left alone keep their click targets, and the rows out of view their pictures. Typing is slow in a long table when every key changes them. The moment is longer than the time between two keys, so that the full drawing does not hold up the next one, and shorter than the way of a hand from the keys to the mouse.
+            // For a moment after an edit, the rows of a table that the edit left alone keep their click targets, and the rows out of view their pictures. Typing is slow in a long table when every key changes them. The moment is longer than the time between two keys, and shorter than the way of a hand from the keys to the mouse.
             clearTimeout(typingTimer);
-            typingTimer = setTimeout(() => {
-                typingTimer = undefined;
-                scheduleDraw();
-            }, 400);
+            typingTimer = setTimeout(finishTyping, 250);
             scheduleDraw();
         }),
         vscode.workspace.onDidChangeConfiguration((event) => {
