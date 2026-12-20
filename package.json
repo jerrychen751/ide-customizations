@@ -428,7 +428,7 @@
         "args": {
           "to": "start"
         },
-        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac && !(antigravity.agentBarVisible && antigravity.canAcceptOrRejectAllAgentEditsInFile)"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac && !(antigravity.agentBarVisible && antigravity.canAcceptOrRejectAllAgentEditsInFile)"
       },
       {
         "key": "cmd+delete",
@@ -436,7 +436,7 @@
         "args": {
           "to": "end"
         },
-        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
       },
       {
         "key": "ctrl+k",
@@ -444,7 +444,7 @@
         "args": {
           "to": "end"
         },
-        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
       },
       {
         "key": "ctrl+backspace",

@@ -651,11 +651,21 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const isForward = to === 'right' || to === 'wordRight' || to === 'end';
         const editor = vscode.window.activeTextEditor;
         const tablesInFront = editor && !target ? findDrawnTables(editor) : [];
-        const held = editor?.selections.length === 1 && editor.selection.isEmpty ? findHeldTable(editor.document.getText(), tablesInFront, editor.document.offsetAt(editor.selection.active), isForward) : undefined;
+        const text = editor?.document.getText() ?? '';
+        const offset = editor?.selections.length === 1 && editor.selection.isEmpty ? editor.document.offsetAt(editor.selection.active) : undefined;
+        const held = offset === undefined ? undefined : findHeldTable(text, tablesInFront, offset, isForward);
         // Without the line break next to a table, the text below would be a row of it, or the text above a part of its header. Backspace goes into the table instead.
         if (held) {
             const { to: end } = held.rows.flatMap(({ cells }) => cells).at(-1)!;
-            return isForward ? undefined : aimAt(editor!, editor!.document.getText(), tablesInFront, { edits: [], selections: [{ anchor: end, active: end }], isOwnStep: true });
+            return isForward ? undefined : aimAt(editor!, text, tablesInFront, { edits: [], selections: [{ anchor: end, active: end }], isOwnStep: true });
+        }
+        // Without the blank line above a table, the cursor is in front of the first pipe, which the next press would take. So it goes into the first cell together with the line.
+        const lineFrom = (offset ?? 0) - (editor?.selection.active.character ?? 0);
+        const below = isForward && offset !== undefined && text.slice(lineFrom, offset).trim() === '' && !findCell(tablesInFront, offset) ? tablesInFront.find((table) => offset <= table.from && /^\r?\n?$/.test(text.slice(offset, findEdges(text, table).top))) : undefined;
+        if (below) {
+            const { top } = findEdges(text, below);
+            const start = below.rows[0].cells[0].from - Math.max(0, top - lineFrom);
+            return aimAt(editor!, text, tablesInFront, { edits: lineFrom < top ? [{ from: lineFrom, to: top, text: '' }] : [], selections: [{ anchor: start, active: start }], isOwnStep: true });
         }
         const isInStep = !target;
         const isDone = await perform((text, selections, tables) => {
