@@ -252,8 +252,8 @@ export function collectMarkup(source: string): Markup[] {
             }
             isAfterDelimiter = child.name === 'TableDelimiter';
         }
-        // The last cell of a row needs no pipe after it.
-        if (content) addCell(findRowEnd(row.to));
+        // The last cell of a row needs no pipe after it. A pipe alone is a row with one empty cell.
+        if (content || (cells.length === 0 && row.name === 'TableRow')) addCell(findRowEnd(row.to));
         return cells;
     }
 

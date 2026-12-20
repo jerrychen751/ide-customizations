@@ -70,7 +70,7 @@ export function stepCursor(text: string, { table, cell }: CellPlace, offset: num
 export function stepRow(text: string, { table, row }: Pick<CellPlace, 'table' | 'row'>, goal: RowGoal, isDown: boolean): number | undefined {
     for (let next = row + (isDown ? 1 : -1); table.rows[next]; next += isDown ? 1 : -1) {
         const offset = findGoal(text, table, next, goal);
-        // A row can be a lone pipe, without a cell to stand in.
+        // A header that is a lone pipe has no cell to stand in.
         if (offset !== undefined) return offset;
     }
     return undefined;

@@ -69,14 +69,16 @@ test('goes up and down in the same column', () => {
     assert.equal(step(findText('a2'), 0, 0, false), findText('a1'));
     assert.equal(step(findText('a1'), 0, 0, false), undefined);
     assert.equal(step(findText('b3'), 1, 0, true), undefined);
-    // A row can be short, and a lone pipe has no cell to stand in. The column stays the same on the way.
+    // A row can be short, and a lone pipe has one empty cell. The column stays the same on the way.
     const uneven = '| a | b |\n|---|---|\n| c |\n|\n| d\\|e | f |';
     const { table: rows } = collectMarkup(uneven).find(({ kind }) => kind === 'tableRow')!;
     const down = (offset: number, column: number, distance: number) => stepRow(uneven, findCell([rows!], offset)!, { column, distance }, true);
     assert.equal(down(uneven.indexOf('b') + 1, 1, 1), uneven.indexOf('c') + 1);
-    assert.equal(down(uneven.indexOf('c') + 1, 1, 1), uneven.indexOf('f') + 1);
+    const pipe = uneven.indexOf('\n|\n') + 2;
+    assert.equal(down(uneven.indexOf('c') + 1, 1, 1), pipe);
+    assert.equal(down(pipe, 1, 1), uneven.indexOf('f') + 1);
     // A pipe with its backslash is drawn as one character.
-    assert.equal(down(uneven.indexOf('c') + 1, 0, 2), uneven.indexOf('d') + 3);
+    assert.equal(down(pipe, 0, 2), uneven.indexOf('d') + 3);
 });
 
 test('keeps its place on the screen between rows and at the edge of a table', () => {

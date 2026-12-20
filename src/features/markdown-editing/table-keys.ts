@@ -372,12 +372,12 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (new Set(places.map((place, i) => place ?? selections[i].active)).size < selections.length) return { edits: [], selections };
             if (selections.length === 1 && selections[0].activePlace && to !== 'previous') {
                 const { table, row, column } = selections[0].activePlace;
-                const { cells, to: end } = table.rows[row];
+                const { cells } = table.rows[row];
                 // A row can have fewer cells than the table has columns. Tab makes the next one.
                 if (to === 'next' && column === cells.length - 1 && cells.length < table.alignments.length) {
-                    const added = text[end - 1] === '|' ? '  |' : ' |  |';
-                    const active = end + added.length - 2;
-                    return { edits: [{ from: end, to: end, text: added }], selections: [{ anchor: active, active }], isOwnStep: true };
+                    const added = addCells(text, table.rows[row], ['']);
+                    const active = added.from + added.text.length - 2;
+                    return { edits: [added], selections: [{ anchor: active, active }], isOwnStep: true };
                 }
                 // Past the last cell, the table gets a new row.
                 if (places[0] === undefined) return planRow(text, selections, () => ({ above: table.rows.length - 1, column: to === 'below' ? column : 0 }));
@@ -885,7 +885,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         sourceLines.set(document, { from, to });
     };
 
-    // A table that the user types by hand is one as soon as its line of dashes is valid, with the cursor still in that line. A row typed below a table starts with a pipe that is in no cell. Drawn at once, such a table would take the cursor away from where the user types, so it shows as it is written until the cursor leaves it.
+    // A table that the user types by hand is one as soon as its line of dashes is valid, with the cursor still in that line. A row typed below a table starts with a pipe alone. Drawn at once, such a table would take the cursor away from where the user types, so it shows as it is written until the cursor leaves it.
     const keepTypedSource = ({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent) => {
         const editor = vscode.window.activeTextEditor;
         if (!editor || editor.document !== document || reason !== undefined || contentChanges.length !== 1) return;
@@ -897,7 +897,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             const lines = findLines(document, candidate);
             return lines.from <= range.start.line && range.start.line <= lines.to;
         });
-        if (!table || (findCell([table], rangeOffset + text.length) && listTables(parseDocument(document)).length <= tableCount)) return;
+        const isNewRow = text === '|' && /^[\s>]*\|$/.test(document.lineAt(range.start.line).text);
+        if (!table || (!isNewRow && findCell([table], rangeOffset + text.length) && listTables(parseDocument(document)).length <= tableCount)) return;
         sourceLines.set(document, findLines(document, table));
     };
 
@@ -1223,16 +1224,18 @@ function findButtonAt(text: string, tables: Table[], offset: number): { table: T
 // Puts cells behind the last one of a row. Text that the row has beyond the last column, which does not show, stays behind them.
 function addCells(text: string, { cells: old }: Table['rows'][number], cells: string[]): Edit {
     const { to } = old.at(-1)!.room;
-    return writeCells(text, text[to] === '|' ? to + 1 : to, cells);
+    const isClosed = text[to] === '|';
+    return writeCells(isClosed ? to + 1 : to, isClosed, cells);
 }
 
 // Adds columns to a table. The header has the line of dashes below it.
 function widenHeader(text: string, { rows: [header] }: Table, cells: string[]): Edit[] {
-    return [addCells(text, header, cells), writeCells(text, text.slice(0, header.to).trimEnd().length, cells.map(() => '---'))];
+    const end = text.slice(0, header.to).trimEnd().length;
+    return [addCells(text, header, cells), writeCells(end, text[end - 1] === '|', cells.map(() => '---'))];
 }
 
-function writeCells(text: string, offset: number, cells: string[]): Edit {
-    return { from: offset, to: offset, text: `${text[offset - 1] === '|' ? '' : ' |'}${cells.map((cell) => ` ${cell} |`).join('')}` };
+function writeCells(offset: number, isClosed: boolean, cells: string[]): Edit {
+    return { from: offset, to: offset, text: `${isClosed ? '' : ' |'}${cells.map((cell) => ` ${cell} |`).join('')}` };
 }
 
 // Folded lines are missing between the ranges in view.
