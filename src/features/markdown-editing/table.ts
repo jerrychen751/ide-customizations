@@ -814,8 +814,8 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         // A cell without text, as a box over the whole cell. The number is its column. VS Code scrolls to the cursor in it, whose place is the one of the element behind the box. So that element is where the text would start, from a marker on, and takes no room.
         case 'cell': {
             const left = first === 0 ? '0px' : `var(--l${first})`;
-            // A marker and the target for the whole row can stand between the two.
-            return { rules: (target) => drawn(`.view-line > span > :is(${target}, ${target} + :empty, ${target} + :empty + :empty) + :not(:empty):not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
+            // A marker and the target for the whole row can stand between the two. A letter that was just typed is the source of the box, and what follows it starts at its right edge.
+            return { source: change('margin-right: 0 !important; letter-spacing: 0 !important;'), rules: (target) => drawn(`.view-line > span > :is(${target}, ${target} + :empty, ${target} + :empty + :empty) + :not(:empty):not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
         }
         default: throw new Error(`No click target is called ${kind}.`);
     }

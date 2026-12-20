@@ -161,7 +161,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         const known = targetTypes.get(key);
         if (known) return known;
         const { source, before, rules } = styleTarget(key);
-        const type = getType(targetTypes, key, () => ({ ...(source !== undefined && injectCss(source)), ...(before !== undefined && { before: { contentText: '', ...injectCss(before) } }) }));
+        // VS Code scrolls to the cursor before the table is drawn with the letter that was just typed, so the letter needs its place in the cell at once. It gets that from the targets that grow with it.
+        const { ClosedClosed, OpenClosed, OpenOpen } = vscode.DecorationRangeBehavior;
+        const growing: Record<string, vscode.DecorationRangeBehavior> = { cell: OpenOpen, marker: OpenOpen, piece: OpenClosed, text: OpenOpen };
+        const rangeBehavior = growing[key.split(' ')[0]] ?? ClosedClosed;
+        const type = getType(targetTypes, key, () => ({ rangeBehavior, ...(source !== undefined && injectCss(source)), ...(before !== undefined && { before: { contentText: '', ...injectCss(before) } }) }));
         if (rules) ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(rules(nameTarget(key), nameTarget))));
         return type;
     };
