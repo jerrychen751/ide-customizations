@@ -91,6 +91,8 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     let clicked: { document: vscode.TextDocument; offset: number; timer: NodeJS.Timeout } | undefined;
     let made: { document: vscode.TextDocument; version: number; active: number } | undefined;
     let madeTime = 0;
+    // When the mouse was last seen to drag from that cell.
+    let dragTime = 0;
     // When the mouse last selected a part of a line, as a second click does.
     let wordTime = 0;
     // What the last delete left behind: the text, the cursor, and the rows that it took all text out of. Deletes that follow each other are undone together, as VS Code does with its own.
@@ -438,8 +440,10 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const followButtonClick = (editor: vscode.TextEditor): boolean => {
         const { document, selections, selection } = editor;
         const anchor = document.offsetAt(selection.anchor);
-        if (made?.document === document && made.active === anchor && made.version === document.version && Date.now() - madeTime < 2000) {
+        // A drag that still follows does so soon, and its moves come close together. A later one starts with a press in the new cell.
+        if (made?.document === document && made.active === anchor && made.version === document.version && Date.now() - madeTime < 2000 && Date.now() - dragTime < 1000) {
             if (!selection.isEmpty) editor.selection = new vscode.Selection(selection.anchor, selection.anchor);
+            dragTime = Date.now();
             return true;
         }
         made = undefined;
@@ -458,9 +462,13 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             const last = table.rows.length - 1;
             const place = { table, row: last, column: 0, cell: table.rows[last].cells[0] };
             const plan = isForRow ? planRow(text, [{ anchor, active: anchor, from: anchor, to: anchor, anchorPlace: place, activePlace: place, isSpanning: false }], () => ({ above: last, column: 0 })) : planColumn(text, table, editor.visibleRanges.some((range) => range.contains(document.positionAt(table.from))) ? table.rows[0].to : anchor);
+            // Undo puts the cursor where it is when the edit comes. That is where it was before the click, or at the start of the last row when that place is out of view.
+            const isBack = lastActives?.editor === editor && lastActives.version === version && editor.visibleRanges.some((range) => range.contains(document.positionAt(lastActives!.offsets[0])));
+            if (isBack) editor.selections = lastActives!.offsets.map((active, i) => new vscode.Selection(document.positionAt(lastActives!.anchors[i]), document.positionAt(active)));
+            else if (isForRow) editor.selection = new vscode.Selection(document.positionAt(place.cell.from), document.positionAt(place.cell.from));
             await aimAt(editor, text, tables, plan);
             made = { document, version: document.version, active: document.offsetAt(editor.selection.active) };
-            madeTime = Date.now();
+            madeTime = dragTime = Date.now();
         }, 100);
         clicked = { document, offset: anchor, timer };
         return true;
