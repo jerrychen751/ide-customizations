@@ -147,8 +147,11 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const place = findCell(findDrawnTables(editor), document.offsetAt(selection.active));
         if (!place) return editor.revealRange(new vscode.Range(selection.active, selection.active));
         const { rows } = place.table;
-        editor.revealRange(new vscode.Range(document.positionAt(rows[place.row - 1]?.to ?? rows[place.row].from), document.positionAt(rows[place.row + 1]?.from ?? rows[place.row].to)));
-        // Only a range within one line also scrolls sideways, as a wide table needs without word wrap.
+        // Showing a range of several lines would scroll a wide table back to its left end, and this command only scrolls up and down.
+        for (const offset of [rows[place.row - 1]?.to, rows[place.row + 1]?.from]) {
+            if (offset === undefined || editor.visibleRanges.some((range) => range.contains(document.positionAt(offset)))) continue;
+            void vscode.commands.executeCommand('revealLine', { lineNumber: document.positionAt(offset).line });
+        }
         editor.revealRange(new vscode.Range(selection.active, selection.active));
     };
 
@@ -964,7 +967,10 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         }
         updateContext();
         // VS Code scrolls sideways to a typed letter before the table is drawn with it.
-        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable') && vscode.workspace.getConfiguration('editor', editor.document).get('wordWrap') === 'off') editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active));
+        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) {
+            redraw();
+            setImmediate(() => editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active)));
+        }
         tableCount = editor?.document.languageId === 'markdown' ? listTables(parseDocument(editor.document)).length : 0;
         if (goals && editor?.selections.map(({ active }) => editor.document.offsetAt(active)).join() !== goals.actives.join()) goals = undefined;
         const { active } = editor?.selection ?? {};

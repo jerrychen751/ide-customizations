@@ -126,15 +126,18 @@ export function countCellLines(units: CellUnit[], maxWidth: number): number[] {
     });
 }
 
-// How much it counts, in lines, that words of a cell are cut in two at each width from 1 up. A name or a price in two pieces is worse than any new line, but a long address has to be cut in most tables.
-export function weighCutWords(units: CellUnit[], maxWidth: number): number[] {
+// The widest word that stays whole. A longer one is an address or a path, which has to be cut in most tables.
+export const LONGEST_WHOLE_WORD = 20;
+
+// How much it counts, in lines, that words of a cell are cut in two at each width from 1 up. A name or a price in two pieces is worse than any new line, and a longer word counts as much as it is told to.
+export function weighCutWords(units: CellUnit[], maxWidth: number, longWeight: number): number[] {
     const words = splitWords(units);
-    return Array.from({ length: maxWidth }, (_value, i) => words.reduce((sum, { width }) => sum + (width <= i + 1 ? 0 : width > 20 ? 1 : 100), 0));
+    return Array.from({ length: maxWidth }, (_value, i) => words.reduce((sum, { width }) => sum + (width <= i + 1 ? 0 : width > LONGEST_WHOLE_WORD ? longWeight : 100), 0));
 }
 
-// The width of the longest word of a cell.
-export function measureLongestWord(units: CellUnit[]): number {
-    return Math.max(1, ...splitWords(units).map(({ width }) => width));
+// The width of the longest word of a cell, among those up to a limit.
+export function measureLongestWord(units: CellUnit[], limit = Infinity): number {
+    return Math.max(1, ...splitWords(units).map(({ width }) => width).filter((width) => width <= limit));
 }
 
 // The unit that each line of a cell starts with at one width. The cell is drawn with exactly these breaks, so the lines on screen are the lines that were counted.

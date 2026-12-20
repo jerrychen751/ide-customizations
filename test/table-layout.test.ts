@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { breakCellLines, countCellLines, countSourceLines, findLineStarts, layoutTable, measureCharacter, planWidths, shareWidths, weighCutWords, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
+import { breakCellLines, countCellLines, countSourceLines, findLineStarts, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, weighCutWords, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
 
 const split = (text: string) => [...text].map((char) => ({ width: measureCharacter(char), isSpace: char === ' ', canBreakAfter: char === '/' }));
 
@@ -62,13 +62,15 @@ test('plans the widths of the columns for the room there is', () => {
 });
 
 test('cuts a word in two only where there is no room for it', () => {
-    assert.deepEqual(weighCutWords(split('ab 漢 cdef'), 5), [300, 100, 100, 0, 0]);
+    assert.deepEqual(weighCutWords(split('ab 漢 cdef'), 5, 1), [300, 100, 100, 0, 0]);
     // An address is long enough to be cut in most tables.
-    assert.equal(weighCutWords(split('x'.repeat(40)), 30)[29], 1);
+    assert.equal(weighCutWords(split('x'.repeat(40)), 30, 0.01)[29], 0.01);
+    assert.equal(measureLongestWord(split(`ab cdef ${'x'.repeat(40)}`)), 40);
+    assert.equal(measureLongestWord(split(`ab cdef ${'x'.repeat(40)}`), 20), 4);
     const rows = [['topic', 'notes'], ['budget', 'word '.repeat(12).trim()]];
     const widths = [6, 59];
     const cells = rows.map((row) => row.map((text, column) => countCellLines(split(text), widths[column])));
-    const cutWords = widths.map((width, column) => rows.map((row) => weighCutWords(split(row[column]), width)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])));
+    const cutWords = widths.map((width, column) => rows.map((row) => weighCutWords(split(row[column]), width, 1)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])));
     // Four lines with the word cut, or five with the word as it is.
     assert.deepEqual(planWidths(cells, widths)(24), [5, 19]);
     assert.deepEqual(planWidths(cells, widths, cutWords)(24), [6, 18]);
@@ -76,7 +78,7 @@ test('cuts a word in two only where there is no room for it', () => {
     const [x, y] = ['x'.repeat(21), 'y'.repeat(24)];
     const long = [['table', 'meeting'], ['meeting budget', 'table table'], ['budget budget budget word', `meeting ${x}`], ['to word word of of', 'word budget a word budget'], [`${x} ${y}`, 'table']];
     const longest = [46, 29];
-    const weights = longest.map((width, column) => long.map((row) => weighCutWords(split(row[column]), width)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])).map((sum) => sum * 0.01));
+    const weights = longest.map((width, column) => long.map((row) => weighCutWords(split(row[column]), width, 0.01)).reduce((sums, cuts) => sums.map((sum, i) => sum + cuts[i])));
     assert.deepEqual(planWidths(long.map((row) => row.map((text, column) => countCellLines(split(text), longest[column]))), longest, weights)(7)?.reduce((sum, width) => sum + width), 7);
 });
 

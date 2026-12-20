@@ -2,7 +2,7 @@ import { formatInlineFormula, growToSymbols } from './draw.ts';
 import type { FormulaRenderer } from './formula.ts';
 import type { CodeHighlighter, CodeToken } from './highlighter.ts';
 import type { Span, Table, TableCell } from './markup.ts';
-import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, weighCutWords, widenColumns } from './table-layout.ts';
+import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, LONGEST_WHOLE_WORD, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, weighCutWords, widenColumns } from './table-layout.ts';
 
 export interface EditorMetrics {
     fontFamily: string;
@@ -47,8 +47,9 @@ export interface DrawnRow {
 // How wide the columns of a table are from this width of the editor on, and the longest word of each column by then.
 export interface ColumnWidths {
     from: number;
-    // The width that they were planned for, which can be a little less.
+    // The width that they were planned for, which can be a little less. It is more for a table that is wider than the editor.
     planned: number;
+    isWide: boolean;
     widths: number[];
     padding: number;
     longestWords: number[];
@@ -63,6 +64,9 @@ export interface DrawnTable {
     // The rule that gives up to PART_SIZE rows the picture that they share.
     drawPart: (part: number) => string;
 }
+
+// How thick the buttons at the edges of a table are, in pixels.
+const BUTTON_SIZE = 12;
 
 // The rows that share a picture. The browser makes a picture anew when anything in it changes, and that takes about as long for one row as for many.
 export const PART_SIZE = 20;
@@ -81,11 +85,13 @@ interface Unit extends CellUnit {
     isCode: boolean;
 }
 
-// The layout of the table from one width of the editor up to the next. Without a layout the text does not fit, and the source shows instead.
+// The layout of the table from one width of the editor up to the next. Without a layout the lines of the editor are too close for a line between two rows, and the source shows instead.
 interface Bucket {
     columns: number;
-    // The width that the layout was made for.
+    // The width that the layout was wanted for.
     planned: number;
+    // Whether the text needs more room than the editor has. The table is wider than the editor then, which scrolls sideways.
+    isWide: boolean;
     // The lines that the source of each row takes, and the lines up to the end of each row.
     counts: number[];
     ends: number[];
@@ -176,73 +182,97 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const naturalWidths = alignments.map((_alignment, column) => Math.max(widthsAtRest[column], measureColumn(column, 'units')));
             const cellLines = contents.map((cells, row) => cells.map((content, column) => content && (content.units === content.unitsAtRest ? linesAtRest[row][column] : countCellLines(content.units, naturalWidths[column]))));
             const longestWords = alignments.map((_alignment, column) => Math.max(...contents.map((cells) => measureLongestWord(cells[column]?.unitsAtRest ?? []))));
-            const addCuts = (widths: number[], key: 'units' | 'unitsAtRest', weight: number) => widths.map((width, column) => contents.map((cells) => weighCutWords(cells[column]?.[key] ?? [], width)).reduce((sums, cuts) => sums.map((sum, at) => sum + cuts[at])).map((sum) => sum * weight));
-            // The plans for a table, from the one that changes least while the user types over those that keep words whole, and those where a cut word counts as one line or a third of one, to those that take the fewest lines.
-            const cutWeights = [0, 1, 0.01, 0.003, 0];
+            // A table that is wider than the editor anyway has the room to keep longer words whole, such as an email address.
+            const [wholeWords, wholeWordsIfWide] = [LONGEST_WHOLE_WORD, LONGEST_WHOLE_WORD * 2].map((limit) => alignments.map((_alignment, column) => Math.max(...contents.map((cells) => measureLongestWord(cells[column]?.unitsAtRest ?? [], limit)))));
+            const addCuts = (widths: number[], key: 'units' | 'unitsAtRest', longWeight: number) => widths.map((width, column) => contents.map((cells) => weighCutWords(cells[column]?.[key] ?? [], width, longWeight)).reduce((sums, cuts) => sums.map((sum, at) => sum + cuts[at])));
+            // The plans for a table: the one that changes least while the user types, the one where a cut in a long word counts as a line, the one where it counts next to nothing, and the one that takes the fewest lines.
+            const cutWeights = [0, 1, 0.01, 0];
             const readPlan = remember((i) => {
-                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, cutWeights[i] > 0 ? addCuts(widthsAtRest, 'unitsAtRest', cutWeights[i]) : undefined);
+                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, addCuts(widthsAtRest, 'unitsAtRest', cutWeights[i]));
                 return remember((room) => {
                     const widths = plan(room);
                     return widths && widenColumns(widths, room, linesAtRest, cellLines, longestWords);
                 });
             });
             // The same plans for the text with the symbols that show in it now.
-            const readPlanNow = remember((i) => remember(planWidths(cellLines, naturalWidths, cutWeights[i] > 0 ? addCuts(naturalWidths, 'units', cutWeights[i]) : undefined)));
+            const readPlanNow = remember((i) => remember(planWidths(cellLines, naturalWidths, addCuts(naturalWidths, 'units', cutWeights[i]))));
             const widest = readPlan(0)(Infinity)!;
-            // The first plan whose text fits: the one that changes least while the user types, the ones that keep words whole, and the ones that take the fewest lines.
             const isAtRest = cellLines.every((lines, row) => lines.every((cell, column) => cell === linesAtRest[row][column]));
-            const findLayout = (counts: number[], columns: number, before?: ColumnWidths): { layout?: TableLayout; isKept?: boolean } => {
-                const room = before ? columns - countFrameColumns(alignments.length, before.padding, fontSize) - before.widths.reduce((sum, width) => sum + width, 0) : -1;
-                const isKeeping = room >= 0 && before!.widths.length === alignments.length && before!.widths.every((width, column) => width >= longestWords[column] || before!.longestWords[column] >= longestWords[column]);
-                const keep = (closest?: number) => (isKeeping ? layoutTable((all) => widenColumns(before!.widths, all, linesAtRest, cellLines, longestWords), cellLines, counts, columns, fontSize, lineHeight, overhang, [before!.padding], closest) : undefined);
-                const plan = (): TableLayout | undefined => {
-                    for (const plans of [[0, 1], [2], [3], [4]]) {
-                        for (const closest of [undefined, CLOSEST_LINES]) {
-                            for (const read of isAtRest ? [readPlan] : [readPlan, readPlanNow]) {
-                                for (const i of read === readPlan ? plans : plans.filter((plan) => plan > 0)) {
-                                    const layout = layoutTable(read(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
-                                    if (layout) return layout;
-                                }
-                            }
-                        }
+            const prefix = text.slice(firstLine, table.rows[0].from);
+            const indent = countColumns(prefix, tabSize);
+            // What is next to the columns in an editor of so many columns: the text in front of the table, and the button behind it that adds a column.
+            const buttonColumns = Math.ceil((BUTTON_SIZE + 2) / (fontSize * 0.6));
+            const findRoom = (columns: number) => columns - indent - buttonColumns;
+            const keepLayout = (counts: number[], columns: number, before: ColumnWidths, closest?: number) => {
+                const isKeeping = findRoom(columns) >= countFrameColumns(alignments.length, before.padding, fontSize) + before.widths.reduce((sum, width) => sum + width, 0) && before.widths.length === alignments.length && before.widths.every((width, column) => width >= longestWords[column] || (before.longestWords[column] >= longestWords[column] && width >= wholeWords[column]));
+                return isKeeping ? layoutTable((all) => widenColumns(before.widths, all, linesAtRest, cellLines, longestWords), cellLines, counts, findRoom(columns), fontSize, lineHeight, overhang, [before.padding], closest) : undefined;
+            };
+            // The layout by the first of the plans whose text fits, with every word whole that is not too long for that.
+            const planLayout = (counts: number[], columns: number, plans: number[], closest?: number, isWide = false) => {
+                for (const read of isAtRest ? [readPlan] : [readPlan, readPlanNow]) {
+                    for (const i of read === readPlan ? plans : plans.filter((plan) => plan > 0)) {
+                        const layout = layoutTable(read(i), cellLines, counts, findRoom(columns), fontSize, lineHeight, overhang, isWide ? [2] : undefined, closest);
+                        if (layout?.widths.every((width, column) => width >= (isWide ? wholeWordsIfWide : wholeWords)[column])) return layout;
                     }
-                    return undefined;
-                };
-                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines, cuts no word and leaves no column much too wide. Lines that are very close are better than columns that move, and than the source.
-                const kept = keep() ?? (marks.length > 0 ? keep(CLOSEST_LINES) : undefined);
+                }
+                return undefined;
+            };
+            const findLayout = (counts: number[], columns: number, before?: ColumnWidths, closest?: number): { layout?: TableLayout; isKept?: boolean } => {
+                // The columns stay as they were for as long as the text fits, so that they do not move to and fro while the user types. Once no cursor is in the table, they stay only where that takes no more lines, cuts no word and leaves no column much too wide. Lines that are very close are better than columns that move.
+                const kept = before && (keepLayout(counts, columns, before) ?? (marks.length > 0 ? keepLayout(counts, columns, before, CLOSEST_LINES) : undefined));
                 if (kept && marks.length > 0) return { layout: kept, isKept: true };
-                const planned = plan();
+                const planned = planLayout(counts, columns, [0, 1], closest) ?? planLayout(counts, columns, [2], closest) ?? planLayout(counts, columns, [3], closest);
                 return kept && planned && countLines(kept) <= countLines(planned) && kept.padding >= planned.padding && kept.lineHeight >= planned.lineHeight && kept.widths.every((width, column) => width <= planned.widths[column] * 1.5 && width >= Math.min(longestWords[column], planned.widths[column])) ? { layout: kept, isKept: true } : { layout: planned };
             };
             const countLines = ({ lines }: TableLayout) => lines.reduce((sum, count) => sum + count, 0);
-            const prefix = text.slice(firstLine, table.rows[0].from);
-            const indent = countColumns(prefix, tabSize);
             const sourceLines = table.rows.map(({ lines }) => lines.map((line) => countSourceLines(line, maxColumns, tabSize)));
             const buckets: Bucket[] = [];
             const columnsNow: ColumnWidths[] = [];
             const shapes = new Map<string, number>();
             // From here on the whole table fits with every cell on one line.
-            const widestColumns = indent + countFrameColumns(widest.length, 2, fontSize) + widest.reduce((sum, width) => sum + width, 0);
-            let step = minColumns;
+            const widestColumns = indent + buttonColumns + countFrameColumns(widest.length, 2, fontSize) + widest.reduce((sum, width) => sum + width, 0);
+            // A few columns more or less do not change much, so a layout is for the widths up to the next step. The steps are the same for every table, so a letter that the user types does not move them.
+            const steps = [minColumns];
+            while (steps.at(-1)! < Math.max(maxColumns, widestColumns)) steps.push(steps.at(-1)! + Math.ceil(Math.max(4, steps.at(-1)! / 20)));
+            // The least width past the editor at which the text fits. With every cell on one line it always does, unless the lines of the editor are too close for that.
+            const findWideLayout = (counts: number[], columns: number, closest?: number): { layout?: TableLayout; size: number } => {
+                const sizes = [...steps.filter((step) => step > columns && step < widestColumns), widestColumns];
+                const readLayout = remember((i) => planLayout(counts, sizes[i], [0, 1], closest, true));
+                let [first, last] = [0, sizes.length - 1];
+                while (first < last) {
+                    const middle = Math.floor((first + last) / 2);
+                    if (readLayout(middle)) last = middle;
+                    else first = middle + 1;
+                }
+                return { layout: readLayout(last), size: sizes[last] };
+            };
             for (let columns = minColumns; columns <= maxColumns; columns++) {
                 const wrapColumn = findWrapColumn(columns);
                 const counts = sourceLines.map((lines) => lines.reduce((sum, line) => sum + (line[wrapColumn - 1] ?? 1), 0));
-                // A few columns more or less do not change much, so a layout is for the widths up to the next step. The steps are the same for every table, so a letter that the user types does not move them.
-                if (columns >= step + Math.max(4, step / 20)) step = columns;
                 const previous = buckets.at(-1);
                 const before = columnsBefore.filter(({ from }) => from <= columns).at(-1);
                 // The widths from before need the room that they were planned for, which can be more than the step.
-                const planned = columns < widestColumns ? Math.max(step, before?.planned ?? 0) : widestColumns;
+                const planned = columns < widestColumns ? Math.max(steps.filter((step) => step <= columns).at(-1)!, before?.isWide ? 0 : before?.planned ?? 0) : widestColumns;
                 if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns) continue;
-                // Where all of the table fits, each column is as wide as its text.
-                const { layout, isKept } = findLayout(counts, planned - indent, columns < widestColumns ? before : undefined);
+                // A table that was wider than the editor stays as it was while the user types in it. Where all of a table fits, each column is as wide as its text.
+                const isBeforeWide = columns < widestColumns && Boolean(before?.isWide);
+                let layout = isBeforeWide && marks.length > 0 ? keepLayout(counts, before!.planned, before!) ?? keepLayout(counts, before!.planned, before!, CLOSEST_LINES) : undefined;
+                let [isKept, isWide, size] = [Boolean(layout), Boolean(layout), layout ? before!.planned : planned];
+                // Lines that are very close are for an editor with such lines, where no text fits otherwise.
+                for (const closest of [undefined, CLOSEST_LINES]) {
+                    if (layout) break;
+                    ({ layout, isKept = false } = findLayout(counts, planned, columns < widestColumns && !isBeforeWide ? before : undefined, closest));
+                    if (layout) break;
+                    const wide = findWideLayout(counts, planned, closest);
+                    if (wide.layout) [layout, size, isWide] = [wide.layout, wide.size, true];
+                }
                 let end = 0;
                 const widths = layout ? `${layout.padding} ${layout.widths.join(' ')}` : '';
                 if (!shapes.has(widths)) shapes.set(widths, buckets.length);
                 // Columns that are wider only while symbols show in a cell count as they were.
-                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords, planned } : before;
+                const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords, planned: size, isWide } : before;
                 if (chosen && JSON.stringify([chosen.padding, chosen.widths]) !== JSON.stringify([columnsNow.at(-1)?.padding, columnsNow.at(-1)?.widths])) columnsNow.push({ ...chosen, from: columns });
-                buckets.push({ columns, planned, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
+                buckets.push({ columns, planned, isWide, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
             }
             // The widths of the editor that a bucket is for, as the page in the picture sees them and as the lines of the editor do.
             const limitPage = (first: number, last = first) => [first > 0 && `(width >= ${buckets[first].columns - indent}ch)`, last + 1 < buckets.length && `(width < ${buckets[last + 1].columns - indent}ch)`].filter(Boolean).join(' and ') || '(width >= 0px)';
@@ -255,17 +285,28 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 return [{ limit: limit(first, last), value }];
             });
             const writeLimits = (stretches: { limit: string; value: string }[]) => stretches.map(({ limit, value }) => ` @container ${limit} { ${value} }`).join('');
+            const writeRight = ({ widths, padding }: TableLayout) => `${indent + widths.reduce((sum, width) => sum + width + padding, 0)}ch + ${widths.length + 1}px`;
+            // How wide the lines and the pictures of a table are that is wider than the editor, with its button and what the editor keeps free behind a line.
+            const writeWidth = (layout: TableLayout) => `calc(${writeRight(layout)} + ${BUTTON_SIZE + 2 + rightMargin}px)`;
+            // The page in a picture sees the width of the editor only where the table fits into it. A wider table has a wider picture, which tells the page its bucket by its height instead: it is taller by 8 pixels for each bucket.
+            const growPicture = ({ layout, isWide }: Bucket, bucket: number) => (isWide ? `--wide: ${writeWidth(layout!)}; --taller: ${8 * (bucket + 1)}px;` : '');
+            const writePage = (rules: (string | undefined)[], height: number) => {
+                const fitting = writeLimits(mergeBuckets(rules.map((rule, i) => (buckets[i].isWide ? undefined : rule)), limitPage));
+                const wide = mergeBuckets(rules.map((rule, i) => (buckets[i].isWide ? rule : undefined)), (first, last) => `(height >= ${height + 8 * first + 4}px) and (height < ${height + 8 * last + 12}px)`);
+                return wide.length === 0 ? fitting : `@media (height < ${height + 4}px) {${fitting} }${wide.map(({ limit, value }) => ` @media ${limit} { ${value} }`).join('')}`;
+            };
 
             // Where the text does not fit, the source shows as VS Code lays it out.
             const shows = writeLimits(mergeBuckets(buckets.map(({ layout }) => (layout ? undefined : 'font-size: inherit !important;'))));
             // The browser checks every line of the editor against each rule for the lines of a table, so those rules are few and hold only what a line itself reads: whether the table is drawn at a width (--d, --i), and what stays the same at every width.
-            const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout }) => (layout ? '--d: block; --i: inline;' : undefined))));
+            // VS Code scrolls sideways as far as its widest line reaches. The text in a line is as wide as the line with its padding, and the rules that ask the line for its width see it without.
+            const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout, isWide }) => (layout ? `--d: block; --i: inline;${isWide ? ` box-sizing: content-box; padding-right: calc(${writeWidth(layout)} - 100cqw);` : ''}` : undefined))));
             const half = Math.floor(lineHeight / 2);
             const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px;${linePlaces} }`;
 
-            // Where the text of a row starts below the top of the row. The text is in the middle of its row. The first row has a line above it, and every row has one below.
             // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
             const isClose = (textHeight: number) => textHeight < 1.2 * fontSize;
+            // Where the text of a row starts below the top of the row. The text is in the middle of its row. The first row has a line above it, and every row has one below.
             const findTextTop = ({ heights, lines, lineHeight: textHeight }: TableLayout, row: number) => {
                 const top = row === 0 ? 1 : 0;
                 const free = heights[row] - top - 1 - lines[row] * textHeight;
@@ -346,14 +387,14 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     while (layout.tops[to + 1] < spans[i]!.bottom) to++;
                 }
                 const shown = contents.slice(from, to + 1).map((_cells, i) => readRow(from + i));
-                const layouts = writeLimits(mergeBuckets(buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - (isClose(layout.lineHeight) ? 2 : 1)}px; --top: ${findPlainTop(layout)}px; --tall: ${lineHeight - findPlainTop(layout) - 3}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`), limitPage));
+                const height = sourceLines.slice(first, last + 1).flat().reduce((sum, lines) => sum + lines[minColumns - 1], 0) * lineHeight;
+                const layouts = writePage(buckets.map(({ layout }, i) => layout && `.band { height: ${spans[i]!.bottom - spans[i]!.top}px; } .table { top: ${layout.tops[from] - spans[i]!.top}px; line-height: ${layout.lineHeight}px; --columns: ${layout.widths.map((width) => `calc(${width + layout.padding}ch + 1px)`).join(' ')}; --space: ${layout.padding / 2}ch; --room: ${layout.lineHeight - (isClose(layout.lineHeight) ? 2 : 1)}px; --top: ${findPlainTop(layout)}px; --tall: ${lineHeight - findPlainTop(layout) - 3}px; }${shown.map(({ writeRules }) => writeRules(i)).join('')}`), height);
                 const body = `<style>${escapeXml(style + layouts)}</style><div class="page"><div class="band">${bars}<div class="table">${from === 0 ? listMarks : ''}${shown.map(({ html }) => html).join('')}</div></div></div>`;
                 // While the editor is not the place that keys go to, a selection is pale.
                 const away = shown.some(({ hasSelection }) => hasSelection) ? ` .view-overlays:not(.focused) & { background-image: ${encode(body, 'class="away"')}; }` : '';
                 // The lines of each row and the lines above it in the picture, which styleRowPicture reads. The picture is as tall as the rows can get, and the page in it fills only the lines that they take at its width.
-                const slices = writeLimits(mergeBuckets(buckets.map(({ counts, ends, layout }) => layout && counts.slice(first, last + 1).map((count, i) => `--o${i}: ${ends[first + i] - count - ends[first] + counts[first]}; --n${i}: ${count};`).join(' '))));
-                const height = sourceLines.slice(first, last + 1).flat().reduce((sum, lines) => sum + lines[minColumns - 1], 0) * lineHeight;
-                return `.cdr:is(<part ${id} ${part}>):not(&) { background-image: ${encode(body, '')}; background-size: 100% ${height}px;${slices}${away} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`;
+                const slices = writeLimits(mergeBuckets(buckets.map((bucket, i) => bucket.layout && `${bucket.counts.slice(first, last + 1).map((count, k) => `--o${k}: ${bucket.ends[first + k] - count - bucket.ends[first] + bucket.counts[first]}; --n${k}: ${count};`).join(' ')} ${growPicture(bucket, i)}`)));
+                return `.cdr:is(<part ${id} ${part}>):not(&) { background-image: ${encode(body, '')}; background-size: 100% calc(${height}px + var(--taller, 0px));${slices}${away} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`;
             };
 
             // A piece whose source is in this line of the editor as a whole, at every width of the bucket, and so in no other line of the row.
@@ -458,9 +499,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const spots = caretSpots.map((bucket) => bucket?.map(({ top, bottom, left, height: caretHeight }) => ({ top: edge === 'top' ? top : -bottom, left, height: caretHeight })));
                     const first = Math.min(...spots.flatMap((bucket) => bucket ?? []).map(({ top }) => top));
                     const last = Math.max(...spots.flatMap((bucket) => bucket ?? []).map((spot) => spot.top + spot.height));
-                    const places = writeLimits(mergeBuckets(spots.map((bucket) => bucket?.map(({ top, left, height: caretHeight }, caret) => `.c${caret} { display: block; left: ${left}; top: ${top - first}px; height: ${caretHeight}px; }`).join(' ')), limitPage));
+                    const places = writePage(spots.map((bucket) => bucket?.map(({ top, left, height: caretHeight }, caret) => `.c${caret} { display: block; left: ${left}; top: ${top - first}px; height: ${caretHeight}px; }`).join(' ')), last - first);
                     const picture = encode(`<style>${escapeXml(caretStyle + places)}</style><div class="page">${carets.map((_caret, caret) => `<u class="c${caret}"></u>`).join('')}</div>`, 'style="height: 100%"');
-                    return `z-index: 2; pointer-events: none; left: 0 !important; width: 100cqw !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% 100% no-repeat; .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+                    return `z-index: 2; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${(edge === 'top' ? 0 : lineHeight) + first}px; height: ${last - first}px !important; background: ${picture} 0 0 / 100% calc(100% + var(--taller, 0px)) no-repeat;${writeLimits(mergeBuckets(buckets.map((bucket, i) => growPicture(bucket, i) || undefined)))} .view-overlays:not(.focused) & { background-image: none; }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
                 };
 
                 const { from, to, lines } = table.rows[row];
@@ -658,7 +699,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
 // The CSS for what is over the first or the last line of a row: the stretch of the picture of its part that lies over the lines of the row (--n), below the ones above it (--o). VS Code draws only what belongs to a line in view, so together the two keep the lines covered while one end of the row is scrolled out. Being in front covers the real cursor and the marks that a search leaves on the hidden source, and clicks pass through. The name is for the lines of the row that styleLines ties to the picture.
 export function styleRowPicture(id: number, row: number, edge: 'top' | 'bottom', lineHeight: number): string {
     const [lines, above] = [`var(--n${row % PART_SIZE}, 0)`, `var(--o${row % PART_SIZE}, 0)`];
-    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: 100cqw !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat;${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat;${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
 }
 
 // Of two pictures that draw the same, the one from the last line of a row is there only while the one from its first line, <top>, is out of view.
@@ -747,10 +788,10 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
 
 // The CSS of a target for a whole row, which the first and the last line of every row hold as a box behind the whole drawn row. VS Code keeps only the lines in view, so the targets on the lines of a row that are scrolled out of view are missing, and a click on a character that is drawn in view finds this box instead. It puts the cursor one character inside that end of the source, where the extension sees it and scrolls to the row. The mouse on the box also tells the row to put its other lines in place.
 export function styleRowTarget(): string {
-    return 'display: var(--d, none); position: absolute; left: 0; top: var(--t); width: 100cqw; height: var(--g); z-index: 1; pointer-events: auto;';
+    return 'display: var(--d, none); position: absolute; left: 0; top: var(--t); width: 100%; height: var(--g); z-index: 1; pointer-events: auto;';
 }
 
-// The rules for the lines of the editor that hold a part of a drawn row, which name the targets for whole rows at the start and at the end of a row. The click targets of a row say where they are from the top of the lines of the row. A line has no height and its text no size, so that only the targets take room in it. Only the targets take clicks, and they are in front of the lines of the editor that they reach over. VS Code takes a click to the right of the end of a line as a click on that end, and a line wider than the editor would make the editor scroll sideways, so the line is as wide as the editor.
+// The rules for the lines of the editor that hold a part of a drawn row, which name the targets for whole rows at the start and at the end of a row. The click targets of a row say where they are from the top of the lines of the row. A line has no height and its text no size, so that only the targets take room in it. Only the targets take clicks, and they are in front of the lines of the editor that they reach over. VS Code takes a click to the right of the end of a line as a click on that end, and a line wider than the editor would make the editor scroll sideways, so the line is as wide as the editor, or as the table where that is wider.
 // The first and the last line of a row stay where they are. No rule can say how far below the first line a line in between is, so such a line is tied to the pictures of the row (--at, --ab), which come before every line in the page: the browser ties a line only to what comes before it, and VS Code adds the lines that scroll into view behind all others. The picture of the first line puts such a line at the top of the lines of the row. Where the first line is out of view, the picture of the last line puts it on the last line. The last line and the lines on it are one pixel tall, by which their targets know to start further up. The browser lays a line that is tied this way out again whenever anything in the editor changes, so it is tied only while the row asks for it (--place), and far above the editor otherwise. It keeps its place from left to right there, because VS Code measures where each line starts when it draws the line, and remembers that.
 // The targets in the cells are in front of the targets for whole rows. A line in between is in front as a whole, and in front of its neighbors while the mouse is on a target in it. During a drag a target for a whole row would pull the selection to its end of the row, so only the one that the mouse went down on stays.
 // VS Code looks for the cursor in the middle of the line of the editor that the mouse is on, which can be half a line above or below the mouse and so on another target. So every line of the editor in a drawn table has a strip across that middle, in front of all targets, where VS Code finds nothing and looks under the mouse instead. The strip is one whole pixel tall, because VS Code looks at whole pixels and the browser at parts of one, and a thinner strip would be in the way for one and not for the other. With the mouse on the strip VS Code would find nothing there either, so a strip that the mouse goes down on is gone until the button is up, and a moment longer, while VS Code looks again. During a drag the browser does not say what the mouse is on, and a drag along a strip would select nothing. So a moment after the mouse went down, a strip close to the middle of the line of text with the cursor goes away, which the row of the cursor says in a rule of its own: the selection follows the mouse on every pixel of that line, and leaves it a few pixels late on one side. Near the edge of a line of text the strip stays, because the selection would leave the line half a line late.
@@ -758,10 +799,11 @@ export function styleRowTarget(): string {
 export function styleLines(rowStart: string, rowEnd: string): string {
     const edge = `:is(${rowStart}, ${rowEnd})`;
     return `@container style(--d: block) {
-            .view-line > span:not(&) { display: inline-block; width: 100cqw; height: 0; position: absolute !important; top: 0 !important; bottom: auto !important; left: 0; font-size: 0; line-height: 0; pointer-events: none; }
+            .view-line > span:not(&) { display: inline-block; width: 100%; height: 0; position: absolute !important; top: 0 !important; bottom: auto !important; left: 0; font-size: 0; line-height: 0; pointer-events: none; }
             .view-line > span:has(> ${rowEnd}):not(&) { height: 1px; }
             .view-line > span > ${edge}:not(&) { --at-x: var(--x, var(--next, 0px)); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); font-size: var(--f) !important; vertical-align: top; }
             .view-line > span:not(:has(> ${edge})):not(&) { height: calc(1px - min(1px, anchor-size(var(--at) height, 0px))); position: var(--place, absolute) !important; top: anchor(var(--at) top, calc(anchor(var(--ab) bottom, -99999px) - var(--b))) !important; left: anchor(var(--at) left, anchor(var(--ab) left, 0px)); z-index: 2; }
+            @container style(--place: fixed) { .view-line > span:not(:has(> ${edge})):not(&) { width: anchor-size(var(--at) width, anchor-size(var(--ab) width, 100cqw)); } }
             .view-line > span:not(:has(> ${edge})):has(> span:hover):not(&) { z-index: 3; }
             .view-line:not(&)::before { content: ''; position: absolute; left: 0; top: var(--m); width: 100%; height: 1px; z-index: 4; pointer-events: auto; transition: visibility 0s 1ms; }
             .view-line:active:not(:has(:active)):not(&)::before { visibility: hidden; transition-delay: 0s !important; }
