@@ -1079,7 +1079,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const isLoose = (part: Edit) => {
             const start = findCell(tables, part.from);
             if (!start || start.cell !== findCell(tables, part.to)?.cell || isDropped || part.text.length < 2) return false;
-            if (!/[\n|]/.test(part.text)) return true;
+            if (!/[\n|]/.test(part.text)) return !part.text.includes('\t');
             const [first, ...others] = part.text.split(/\r?\n/);
             const rest = /^[^\r\n]*/.exec(text.slice(part.to))![0];
             const isPiped = hasOuterPipe(start.table.rows[0].lines[0]);
