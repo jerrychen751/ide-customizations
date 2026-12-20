@@ -75,7 +75,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     // The selections that the last changes left behind, by the text after each one. VS Code does not know them when it does a change again.
     let reached: { document: vscode.TextDocument; selections: Map<string, Ends[]> } | undefined;
     // The lines of the table that shows as source in each file. They move along with the edits above them and in them.
-    const sourceLines = new WeakMap<vscode.TextDocument, Span & { isTyped?: boolean }>();
+    const sourceLines = new WeakMap<vscode.TextDocument, Span & { isTyped?: boolean; isTakenBack?: boolean; isUndone?: boolean }>();
     // Where the cursors were before they last moved, which tells the way a cursor was going.
     let lastActives: { editor: vscode.TextEditor; version: number; offsets: number[]; anchors: number[]; isByMouse: boolean } | undefined;
     // The line of the cursor, and the column that it goes up and down in outside of the tables.
@@ -124,7 +124,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         // A table cannot be drawn over lines that are not there.
         const spans = findFolds(editor);
         const lines = sourceLines.get(document);
-        if (lines) spans.push(lines);
+        if (lines && !lines.isTakenBack) spans.push(lines);
         if (spans.length === 0) return [];
         return listTables(parseDocument(document)).filter((table) => {
             const lines = findLines(document, table);
@@ -880,12 +880,14 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         if (!editor || editor.document.languageId !== 'markdown') return;
         const { document } = editor;
         const lines = listTables(parseDocument(document)).map((table) => findLines(document, table)).find(({ from, to }) => from <= editor.selection.active.line && editor.selection.active.line <= to);
-        if (!sourceLines.delete(document) && lines) sourceLines.set(document, lines);
+        const shown = sourceLines.get(document);
+        if (shown && !shown.isTakenBack) sourceLines.delete(document);
+        else if (lines) sourceLines.set(document, lines);
         redraw();
         refresh();
     };
 
-    const moveSourceLines = ({ document, contentChanges }: vscode.TextDocumentChangeEvent) => {
+    const moveSourceLines = ({ document, contentChanges, reason }: vscode.TextDocumentChangeEvent) => {
         const lines = sourceLines.get(document);
         if (!lines) return;
         // Every change says where it was in the text before all of them.
@@ -896,12 +898,19 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (range.start.line <= lines.to) to += added;
         }
         sourceLines.set(document, { ...lines, from, to });
-        if (!lines.isTyped || contentChanges.some(({ text }) => text !== '')) return;
-        // A row typed by hand that is deleted or undone again leaves a blank line below the table, and nothing to show as it is written.
-        const readLine = (line: number) => (line < document.lineCount ? document.lineAt(line).text : '');
-        const below = contentChanges.map(({ range }) => range.start.line).filter((line) => from < line && line <= lines.to && /^[\s>]*$/.test(readLine(line)) && !readLine(line + 1).includes('|'));
-        if (below.length === 0 || !listTables(parseDocument(document)).some((table) => below.includes(findLines(document, table).to + 1))) return;
-        sourceLines.delete(document);
+        const isAdded = contentChanges.some(({ text }) => text !== '');
+        if (lines.isTakenBack && isAdded) {
+            // Only Redo brings back what Undo took, and only Undo what a key took.
+            if (reason === (lines.isUndone ? vscode.TextDocumentChangeReason.Redo : vscode.TextDocumentChangeReason.Undo) && contentChanges.some(({ range, text }) => text.includes('|') && range.start.line >= lines.to)) sourceLines.set(document, { from, to, isTyped: true });
+            else sourceLines.delete(document);
+            redraw();
+        } else if (lines.isTakenBack && contentChanges.some(({ range }) => range.start.line < lines.to)) sourceLines.delete(document);
+        if (!lines.isTyped || lines.isTakenBack || isAdded) return;
+        // A row typed by hand that is deleted or undone again leaves a blank line below the table, and nothing to show as it is written until Undo or Redo brings it back.
+        const below = contentChanges.map(({ range }) => range.start.line).filter((line) => from < line && line <= lines.to && /^[\s>]*$/.test(document.lineAt(Math.min(line, document.lineCount - 1)).text));
+        const line = below.length === 0 ? undefined : listTables(parseDocument(document)).map((table) => findLines(document, table).to + 1).find((end) => below.includes(end));
+        if (line === undefined) return;
+        sourceLines.set(document, { from, to: line, isTyped: true, isTakenBack: true, isUndone: reason === vscode.TextDocumentChangeReason.Undo });
         redraw();
     };
 
@@ -1149,7 +1158,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const end = (editor && findSourceTables(editor).map((table) => findLines(editor.document, table).to + 1).at(-1)) ?? -1;
         // The user can look at another file and come back.
         const lines = editor && sourceLines.get(editor.document);
-        if (lines && (line! < lines.from || line! > Math.min(lines.to, end))) {
+        if (lines && (line! < lines.from || line! > (lines.isTakenBack ? lines.to : Math.min(lines.to, end)))) {
             sourceLines.delete(editor.document);
             redraw();
         }
