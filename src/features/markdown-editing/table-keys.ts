@@ -337,6 +337,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const native = { left: 'cursorLeft', right: 'cursorRight', wordLeft: 'cursorWordLeft', wordRight: 'cursorWordEndRight', start: 'cursorHome', end: 'cursorEnd', up: 'cursorUp', down: 'cursorDown' }[to];
         const count = ++moveCount;
         if (!isDone) await vscode.commands.executeCommand(`${native}${isSelecting ? 'Select' : ''}`);
+        else if (isSelecting && !isVertical) await revealCell();
         const editor = vscode.window.activeTextEditor;
         if (x === undefined || !editor || editor.selections.length !== 1 || (isDone && editor.document.lineAt(editor.selection.active.line).isEmptyOrWhitespace)) return;
         // VS Code counts from the start of a line as the screen shows it.
