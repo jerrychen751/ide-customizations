@@ -408,8 +408,9 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             });
             const isWhole = rows.length === table.rows.length;
             const isPart = touching.every(({ from, to }) => from >= lines.from && to <= lines.to);
-            if (isDeleting && isPart && covered.length === 1 && (isWhole || rows[0] > 0)) {
-                const plan = planRemoval(text, table, { from: rows[0], to: rows.at(-1)! });
+            if (isDeleting && isPart && covered.length === 1 && (isWhole || rows.at(-1)! > 0)) {
+                // A table cannot be without its header, so the header stays when only some of the other rows go.
+                const plan = planRemoval(text, table, { from: isWhole ? 0 : Math.max(rows[0], 1), to: rows.at(-1)! });
                 const place = findCell([table], document.offsetAt(editor.selection.active));
                 const next = rows.at(-1)! + 1;
                 const goal = place && !isWhole ? findGoal(text, table, table.rows[next] ? next : rows[0] - 1, readGoal(text, place, document.offsetAt(editor.selection.active))) : undefined;
