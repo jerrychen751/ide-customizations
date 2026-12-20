@@ -665,17 +665,17 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             // VS Code knows whether it put in the second bracket of a pair by itself.
             if (to === 'left' && isInStep && selections.every(({ from, to: last }) => from === last && /^(\(\)|\[\]|\{\}|""|''|``)$/.test(text.slice(from - 1, from + 1)))) return undefined;
             // Whole rows without text have nothing to empty, so they go at once, also when the line break behind the last one is selected too.
-            const selectedTable = selections.length === 1 && isSpanning && /^[\s>|]*$/.test(text.slice(start, end)) ? (activePlace ?? anchorPlace)?.table : undefined;
+            const table = selections.length === 1 ? (activePlace ?? anchorPlace)?.table : undefined;
+            const selectedTable = isSpanning && /^[\s>|]*$/.test(text.slice(start, end)) ? table : undefined;
             // Text behind the last column is not drawn, but it is still text.
             const isBlank = (row: Table['rows'][number]) => hasNoText(row) && /^[\s|]*$/.test(text.slice(row.cells.at(-1)!.to, row.to));
             const selectedRows = selectedTable?.rows.filter(({ cells }, index) => index > 0 && start <= cells[0].from && end >= cells.at(-1)!.to) ?? [];
             if (selectedRows.length > 0 && selectedRows.every(isBlank) && /^[ \t]*(\r?\n[ \t>]*)?$/.test(text.slice(selectedTable!.to, Math.max(end, selectedTable!.to)))) plan = planRemoval(text, selectedTable!, { from: selectedTable!.rows.indexOf(selectedRows[0]), to: selectedTable!.rows.indexOf(selectedRows.at(-1)!) }, 0);
-            else if (selections.length === 1 && activePlace) {
-                const { table, row, column, cell } = activePlace;
+            else if (table) {
                 // A second press takes away the rows that the first one emptied. So does one at the very start of a row without text. The header stays, unless the whole table goes.
-                const isEmpty = !isForward && row > 0 && column === 0 && start === end && active <= cell.from && isBlank(table.rows[row]);
-                const rows = run?.isNewRow && isForward ? undefined : run?.rows ?? (isEmpty ? { from: row, to: row } : undefined);
-                if (rows) plan = planRemoval(text, table, rows, column);
+                const isEmpty = !isForward && activePlace && activePlace.row > 0 && activePlace.column === 0 && start === end && active <= activePlace.cell.from && isBlank(table.rows[activePlace.row]);
+                const rows = run?.isNewRow && isForward ? undefined : run?.rows ?? (isEmpty ? { from: activePlace.row, to: activePlace.row } : undefined);
+                if (rows && activePlace) plan = planRemoval(text, table, rows, activePlace.column);
                 else if (isSpanning) {
                     const covered = table.rows.flatMap(({ cells }, index) => (cells.length > 0 && start <= cells[0].from && end >= cells.at(-1)!.to ? [index] : []));
                     const body = covered.length === table.rows.length ? covered : covered.filter((index) => index > 0);
