@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { breakCellLines, countCellLines, weighCutWords, countSourceLines, findLineStarts, layoutTable, measureCharacter, planWidths, shareWidths, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
+import { breakCellLines, countCellLines, countSourceLines, findLineStarts, layoutTable, measureCharacter, planWidths, shareWidths, weighCutWords, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
 
 const split = (text: string) => [...text].map((char) => ({ width: measureCharacter(char), isSpace: char === ' ', canBreakAfter: char === '/' }));
 

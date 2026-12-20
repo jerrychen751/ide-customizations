@@ -177,16 +177,17 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             const cellLines = contents.map((cells, row) => cells.map((content, column) => content && (content.units === content.unitsAtRest ? linesAtRest[row][column] : countCellLines(content.units, naturalWidths[column]))));
             const longestWords = alignments.map((_alignment, column) => Math.max(...contents.map((cells) => measureLongestWord(cells[column]?.unitsAtRest ?? []))));
             const addCuts = (widths: number[], key: 'units' | 'unitsAtRest', weight: number) => widths.map((width, column) => contents.map((cells) => weighCutWords(cells[column]?.[key] ?? [], width)).reduce((sums, cuts) => sums.map((sum, at) => sum + cuts[at])).map((sum) => sum * weight));
-            // The plans for a table, from the one that changes least while the user types over those that keep words whole, and those where a cut word counts as one line or a third of one, to those that take the fewest lines. A half is for the text with the symbols that show in it now.
+            // The plans for a table, from the one that changes least while the user types over those that keep words whole, and those where a cut word counts as one line or a third of one, to those that take the fewest lines.
+            const cutWeights = [0, 1, 0.01, 0.003, 0];
             const readPlan = remember((i) => {
-                const weight = [0, 1, 0.01, 0.003, 0][Math.floor(i)];
-                if (i % 1 > 0) return remember(planWidths(cellLines, naturalWidths, weight > 0 ? addCuts(naturalWidths, 'units', weight) : undefined));
-                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, weight > 0 ? addCuts(widthsAtRest, 'unitsAtRest', weight) : undefined);
+                const plan = i === 0 ? shareWidths(longestWords, widthsAtRest) : planWidths(linesAtRest, widthsAtRest, cutWeights[i] > 0 ? addCuts(widthsAtRest, 'unitsAtRest', cutWeights[i]) : undefined);
                 return remember((room) => {
                     const widths = plan(room);
                     return widths && widenColumns(widths, room, linesAtRest, cellLines, longestWords);
                 });
             });
+            // The same plans for the text with the symbols that show in it now.
+            const readPlanNow = remember((i) => remember(planWidths(cellLines, naturalWidths, cutWeights[i] > 0 ? addCuts(naturalWidths, 'units', cutWeights[i]) : undefined)));
             const widest = readPlan(0)(Infinity)!;
             // The first plan whose text fits: the one that changes least while the user types, the ones that keep words whole, and the ones that take the fewest lines.
             const isAtRest = cellLines.every((lines, row) => lines.every((cell, column) => cell === linesAtRest[row][column]));
@@ -195,11 +196,13 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const isKeeping = room >= 0 && before!.widths.length === alignments.length && before!.widths.every((width, column) => width >= longestWords[column] || before!.longestWords[column] >= longestWords[column]);
                 const keep = (closest?: number) => (isKeeping ? layoutTable((all) => widenColumns(before!.widths, all, linesAtRest, cellLines, longestWords), cellLines, counts, columns, fontSize, lineHeight, overhang, [before!.padding], closest) : undefined);
                 const plan = (): TableLayout | undefined => {
-                    for (const plans of isAtRest ? [[0, 1], [2], [3], [4]] : [[0, 1, 1.5], [2, 2.5], [3, 3.5], [4, 4.5]]) {
+                    for (const plans of [[0, 1], [2], [3], [4]]) {
                         for (const closest of [undefined, CLOSEST_LINES]) {
-                            for (const i of plans) {
-                                const layout = layoutTable(readPlan(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
-                                if (layout) return layout;
+                            for (const read of isAtRest ? [readPlan] : [readPlan, readPlanNow]) {
+                                for (const i of read === readPlanNow ? plans.filter((i) => i > 0) : plans) {
+                                    const layout = layoutTable(read(i), cellLines, counts, columns, fontSize, lineHeight, overhang, undefined, closest);
+                                    if (layout) return layout;
+                                }
                             }
                         }
                     }

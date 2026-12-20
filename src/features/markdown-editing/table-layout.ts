@@ -204,7 +204,7 @@ export function planWidths(cellLines: (number[] | undefined)[][], naturalWidths:
     // The plans go from the natural widths down to the least ones. Each step narrows the column that costs the fewest new lines for every column of room it frees. A row is as tall as its tallest cell, so lines that a row already has cost nothing in its other cells.
     const widths = [...naturalWidths];
     const tallest = cellLines.map(() => 1);
-    const plans = [{ widths: [...widths], tallest: [...tallest] }];
+    const plans: { widths: number[]; tallest: number[]; costs?: number[][] }[] = [{ widths: [...widths], tallest: [...tallest] }];
     for (;;) {
         let best: { column: number; width: number; rate: number } | undefined;
         for (const [column, current] of widths.entries()) {
@@ -225,21 +225,21 @@ export function planWidths(cellLines: (number[] | undefined)[][], naturalWidths:
         plans.push({ widths: [...widths], tallest: [...tallest] });
     }
     // The power makes the tallest cell of a row count far more than the others.
-    const costs = naturalWidths.map((natural, column) => (allowed: number[]) => Array.from({ length: natural }, (_value, i) => cellLines.reduce((sum, _row, row) => sum + (countLines(row, column, i + 1) / allowed[row]) ** 4, countCuts(column, i + 1))));
+    const measureCosts = (allowed: number[]) => naturalWidths.map((natural, column) => Array.from({ length: natural }, (_value, i) => cellLines.reduce((sum, _row, row) => sum + (countLines(row, column, i + 1) / allowed[row]) ** 4, countCuts(column, i + 1))));
 
     return (room) => {
         const plan = plans.find((candidate) => candidate.widths.reduce((sum, width) => sum + width, 0) <= room);
         if (!plan) return undefined;
         // A step can free more room than was asked for. What is left over goes to the columns that gain the most from it.
         const chosen = [...plan.widths];
-        const columnCosts = costs.map((cost) => cost(plan.tallest));
+        const costs = (plan.costs ??= measureCosts(plan.tallest));
         let free = room - chosen.reduce((sum, width) => sum + width, 0);
         while (free > 0) {
             let widening: { column: number; width: number; gain: number } | undefined;
             for (const [column, width] of chosen.entries()) {
-                const cost = columnCosts[column][width - 1];
+                const cost = costs[column][width - 1];
                 for (let wider = width + 1; wider <= Math.min(naturalWidths[column], width + free); wider++) {
-                    const gain = (cost - columnCosts[column][wider - 1]) / (wider - width);
+                    const gain = (cost - costs[column][wider - 1]) / (wider - width);
                     if (gain > (widening?.gain ?? 0)) widening = { column, width: wider, gain };
                 }
             }
@@ -253,13 +253,15 @@ export function planWidths(cellLines: (number[] | undefined)[][], naturalWidths:
             const ranked = cellLines.map((_cells, row) => chosen.map((width, column) => ({ column, lines: countLines(row, column, width) })).sort((a, b) => b.lines - a.lines).slice(0, 3));
             let move: { to: number; from: number; step: number } | undefined;
             search: for (const [to, wide] of chosen.entries()) {
+                // Most columns save nothing even with the most room they can get here, whichever column it comes from.
+                const widest = Math.min(wide + 16, naturalWidths[to]);
+                const mostSaved = ranked.reduce((sum, cells, row) => sum + cells[0].lines - Math.max(cells.find(({ column }) => column !== to)?.lines ?? 1, countLines(row, to, widest)), countCuts(to, wide) - countCuts(to, widest));
+                if (mostSaved < 1e-6) continue;
                 for (const [from, narrow] of chosen.entries()) {
                     if (to === from) continue;
-                    for (let step = 1; step <= Math.min(16, narrow - 1, naturalWidths[to] - wide); step++) {
-                        const saved = ranked.reduce((sum, cells, row) => {
-                            const rest = cells.find(({ column }) => column !== to && column !== from)?.lines ?? 1;
-                            return sum + cells[0].lines - Math.max(rest, countLines(row, to, wide + step), countLines(row, from, narrow - step));
-                        }, countCuts(to, wide) + countCuts(from, narrow) - countCuts(to, wide + step) - countCuts(from, narrow - step));
+                    const others = ranked.map((cells) => cells.find(({ column }) => column !== to && column !== from)?.lines ?? 1);
+                    for (let step = 1; step <= Math.min(narrow - 1, widest - wide); step++) {
+                        const saved = ranked.reduce((sum, cells, row) => sum + cells[0].lines - Math.max(others[row], countLines(row, to, wide + step), countLines(row, from, narrow - step)), countCuts(to, wide) + countCuts(from, narrow) - countCuts(to, wide + step) - countCuts(from, narrow - step));
                         // Cut words can count as a part of a line, so what saves nothing can come out a little above zero. Two columns would hand the same room to each other without an end.
                         if (saved < 1e-6) continue;
                         move = { to, from, step };
