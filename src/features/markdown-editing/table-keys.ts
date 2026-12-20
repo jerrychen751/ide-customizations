@@ -485,6 +485,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         });
         const plan = plans.find(({ edits }) => listTables(collectMarkup(applyEdits(text, edits))).length > tables.length);
         if (plan) await aimAt(editor, text, tables, plan);
+        else vscode.window.setStatusBarMessage('A table cannot go here, because the text around the cursor is code or a comment.', 5000);
     };
 
     // Moves, copies or deletes whole lines, with the commands of VS Code. The header stays in front of the line of dashes, and a row does not leave the table.
