@@ -218,9 +218,10 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const counts = sourceLines.map((lines) => lines.reduce((sum, line) => sum + (line[wrapColumn - 1] ?? 1), 0));
                 // A few columns more or less do not change much, so a layout is for the widths up to the next step. The steps are the same for every table, so a letter that the user types does not move them.
                 if (columns >= step + Math.max(4, step / 20)) step = columns;
-                const planned = columns < widestColumns ? step : widestColumns;
                 const previous = buckets.at(-1);
                 const before = columnsBefore.filter(({ from }) => from <= columns).at(-1);
+                // The widths from before need the room that they were planned for, which can be more than the step.
+                const planned = columns < widestColumns ? Math.max(step, before?.from ?? 0) : widestColumns;
                 if (previous?.planned === planned && previous.counts.join() === counts.join() && before?.from !== columns) continue;
                 // Where all of the table fits, each column is as wide as its text.
                 const { layout, isKept } = findLayout(counts, planned - indent, columns < widestColumns ? before : undefined);
@@ -229,7 +230,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 if (!shapes.has(widths)) shapes.set(widths, buckets.length);
                 // Columns that are wider only while symbols show in a cell count as they were.
                 const chosen = layout && !isKept ? { widths: layout.widths, padding: layout.padding, longestWords } : before;
-                if (chosen && JSON.stringify(chosen.widths) !== JSON.stringify(columnsNow.at(-1)?.widths)) columnsNow.push({ ...chosen, from: columns });
+                if (chosen && JSON.stringify([chosen.padding, chosen.widths]) !== JSON.stringify([columnsNow.at(-1)?.padding, columnsNow.at(-1)?.widths])) columnsNow.push({ ...chosen, from: columns });
                 buckets.push({ columns, planned, counts, ends: counts.map((count) => (end += count)), layout, shape: shapes.get(widths)! });
             }
             // The widths of the editor that a bucket is for, as the page in the picture sees them and as the lines of the editor do.
@@ -591,12 +592,13 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 if (formula) {
                     if (formulaMarkup!.from !== start) continue;
                     const { css, width, height, depth } = formatInlineFormula(formula, Infinity);
-                    // A column is about 0.6 em in the fonts people use for code. A formula that is taller than a line shrinks to it, and one that is a little wider than its columns shrinks to them, which leaves less empty space next to it.
-                    const columns = Math.ceil((Math.min(1, metrics.lineHeight / metrics.fontSize / height) * width / 0.6) * 0.95);
-                    const size = `min(1em, var(--room) / ${height}, ${columns}ch / ${width})`;
+                    // A column is about 0.6 em in the fonts people use for code. A formula that is taller than a line shrinks to it. One that is a little wider than its columns reaches over them by up to 0.15 columns on each side, such as a single letter, or shrinks to them, which leaves less empty space next to it.
+                    const wanted = Math.min(1, metrics.lineHeight / metrics.fontSize / height) * width / 0.6;
+                    const columns = Math.ceil(Math.min(wanted * 0.95, wanted - 0.3));
+                    const size = `min(1em, var(--room) / ${height}, ${columns + 0.3}ch / ${width})`;
                     // A row cuts off what hangs out of it, so a formula that reaches far above or below its line moves into the row. The middle of a line is about 0.35 em above the bottom of its letters.
                     const top = `max(${height - depth} * ${size} - var(--room) / 2 - 0.35em, min(0px, var(--room) / 2 - 0.35em - ${depth} * ${size}))`;
-                    units.push({ at: start, end: formulaMarkup!.to, width: columns, target: 'halves', html: `<b style="width: ${columns}ch; position: relative; top: ${top}"><span style="font-size: ${size}; ${escapeXml(css)}"></span></b>`, css: '', isCode: false });
+                    units.push({ at: start, end: formulaMarkup!.to, width: columns, target: 'halves', html: `<b style="width: ${columns}ch; position: relative; top: ${top}"><span style="font-size: ${size}; ${escapeXml(css)} max-width: none; margin-left: -1em; margin-right: -1em;"></span></b>`, css: '', isCode: false });
                     continue;
                 }
                 if (around.some((markup) => markup.kind === 'image' && markup.from === start)) units.push({ at: start, end: start + 2, width: 2, target: 'text', html: '<b>▣</b> ', css: `color: ${link}`, isCode: false });

@@ -72,12 +72,13 @@ test('cuts a word in two only where that saves a line', () => {
     assert.deepEqual(planWidths(cells, widths, cutWords)(24), [6, 18]);
 });
 
-test('shares the room among the columns as a web page does', () => {
+test('shares the room among the columns in equal parts', () => {
     const chooseWidths = shareWidths([4, 6, 5], [4, 26, 15]);
     assert.deepEqual(chooseWidths(60), [4, 26, 15]);
     assert.deepEqual(chooseWidths(45), [4, 26, 15]);
-    // The columns that want more get it two to one.
-    assert.deepEqual(chooseWidths(30), [4, 16, 10]);
+    assert.deepEqual(chooseWidths(30), [4, 14, 12]);
+    // A column that wants less than its part gets all that it wants.
+    assert.deepEqual(chooseWidths(37), [4, 18, 15]);
     assert.deepEqual(chooseWidths(15), [4, 6, 5]);
     assert.deepEqual(chooseWidths(14), undefined);
 });

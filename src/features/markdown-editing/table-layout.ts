@@ -180,18 +180,20 @@ function wrapWords(words: Word[], limit: number, addLine: (start: number) => voi
     return true;
 }
 
-// Shares the room there is among the columns as a web page does: each one gets its longest word, and the rest goes to the columns that want more, in proportion to how much more they want. The widths then change little by little while the user types. Undefined when there is no room for the longest words.
+// Shares the room there is among the columns: each one gets its longest word, and the rest goes in equal parts to the columns that want more, so that a short label stays on one line next to a long text. The widths then change little by little while the user types. Undefined when there is no room for the longest words.
 export function shareWidths(leastWidths: number[], naturalWidths: number[]): (room: number) => number[] | undefined {
     const least = leastWidths.reduce((sum, width) => sum + width, 0);
-    const wanted = naturalWidths.reduce((sum, width) => sum + width, 0) - least;
+    const wanted = naturalWidths.map((natural, column) => ({ column, more: natural - leastWidths[column] })).sort((a, b) => a.more - b.more);
     return (room) => {
         if (room < least) return undefined;
-        let sum = 0;
-        return naturalWidths.map((natural, column) => {
-            const before = sum;
-            sum += natural - leastWidths[column];
-            return leastWidths[column] + (room - least >= wanted ? sum - before : Math.floor((sum * (room - least)) / wanted) - Math.floor((before * (room - least)) / wanted));
-        });
+        const widths = [...leastWidths];
+        let free = room - least;
+        for (const [i, { column, more }] of wanted.entries()) {
+            const share = Math.min(more, Math.floor(free / (wanted.length - i)));
+            widths[column] += share;
+            free -= share;
+        }
+        return widths;
     };
 }
 
