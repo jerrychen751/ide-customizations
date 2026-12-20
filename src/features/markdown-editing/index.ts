@@ -267,8 +267,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         // A theme that leaves one of these colors out gets the color that VS Code would use.
         const selection = theme?.colors['editor.selectionBackground'] ?? (theme?.type === 'light' ? '#add6ff' : '#264f78');
         renderers.renderTable = next && createTableRenderer({
-            link: theme.colors['textLink.foreground'] ?? next.foreground,
-            muted: theme.colors['descriptionForeground'] ?? `color-mix(in srgb, ${next.foreground} 70%, transparent)`,
+            link: theme.colors['textLink.foreground'] ?? (theme.type === 'light' ? '#006ab1' : '#3794ff'),
+            muted: theme.colors['descriptionForeground'] ?? (theme.type === 'light' ? '#717171' : `color-mix(in srgb, ${next.foreground} 70%, transparent)`),
             cursor: theme.colors['editorCursor.foreground'] ?? (theme.type === 'light' ? '#000000' : '#aeafad'),
             selection,
             inactiveSelection: theme.colors['editor.inactiveSelectionBackground'] ?? `color-mix(in srgb, ${selection} 50%, transparent)`,
