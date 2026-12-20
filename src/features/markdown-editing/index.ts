@@ -53,8 +53,6 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const columnButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleColumnButton()) } });
     const rowButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, before: { contentText: '', ...injectCss(styleRowButton()) } });
     ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleButtons(selectPart(columnButtonType, 4), selectPart(rowButtonType, 3)))));
-    // A rule that looked into the layer of the lines from each line would make the browser check every line again after each change of one, so the layer says in a name that its lines are to be containers of their own.
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss('@container style(--lines: own) { .view-lines > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; } }')));
     // Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
     const quoteLine = selectPart(markupTypes.get('quoteLine')!, 1);
     const quoteRow = `.view-line:not(:has(> span > ${selectPart(markupTypes.get('quoteStart')!, 1)})) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
@@ -105,15 +103,13 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         }
         const backgroundNames = new Map<string, string>();
         for (const [css, { range, preferred }] of backgrounds) {
-            const others = preferred.map((other) => backgroundNames.get(other)!);
-            const hidden = `--hidden${others.at(-1)?.replace(/\W+/g, '-')}`;
-            const hiding = others.length > 0 ? `visibility: var(${hidden}, visible); .view-overlays:has(${others.join()}):not(&) { ${hidden}: hidden; }` : '';
+            const hiding = preferred.length > 0 ? `.view-overlays:has(${preferred.map((other) => backgroundNames.get(other)).join()}) & { display: none; }` : '';
             const type = getType(backgroundTypes, `${css} ${hiding}`, (rule) => ({ backgroundColor: `transparent; ${rule}` }));
             backgroundNames.set(css, selectPart(type, 0));
             apply(type, [{ range }]);
         }
         // The rules name what they are for by its table and its row. What is not drawn has no elements that a rule could mean.
-        const names = new Map([['start', selectPart(rowStartType, 4)], ['end', selectPart(rowEndType, 4)], ['button', selectPart(columnButtonType, 4)], ['formula', `:is(${selectPart(markupTypes.get('formula')!, 3)}, ${selectPart(markupTypes.get('formula')!, 4)})`]]);
+        const names = new Map([['start', selectPart(rowStartType, 4)], ['end', selectPart(rowEndType, 4)], ['formula', `:is(${selectPart(markupTypes.get('formula')!, 3)}, ${selectPart(markupTypes.get('formula')!, 4)})`]]);
         const addRule = (css: string) => {
             const type = getType(changingRuleTypes, css.replace(/<([a-z]+[\d ]*)>/g, (_name, name: string) => names.get(name) ?? (name.startsWith('piece') ? nameTarget(name) : ':not(*)')), (rule) => injectCss(rule));
             rules.add(type);
@@ -143,18 +139,16 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         for (const [key, { css, range }] of carets) {
             const type = getPictureType(key, '');
             apply(type, [{ range }]);
-            addRule(`.cdr${selectPart(type, 0)}:not(&) { ${css} }`);
+            addRule(`.cdr${selectPart(type, 0)}:not(&) { ${css.replaceAll('<top>', () => nameTop(key))} }`);
         }
         // A picture is a long text, so its rule is made anew only when the picture or the rows that show it change.
         const partRules: DrawnState['partRules'] = new Map();
-        for (const [key, partCss] of parts) {
+        for (const [key, css] of parts) {
             const rows = names.get(`part ${key}`)!;
-            for (const [i, css] of partCss.entries()) {
-                const before = previous?.partRules.get(`${key} ${i}`);
-                const type = before?.css === css && before.rows === rows ? before.type : addRule(css);
-                rules.add(type);
-                partRules.set(`${key} ${i}`, { css, rows, type });
-            }
+            const before = previous?.partRules.get(key);
+            const type = before?.css === css && before.rows === rows ? before.type : addRule(css);
+            rules.add(type);
+            partRules.set(key, { css, rows, type });
         }
         for (const css of lineRules) addRule(css);
         for (const [key, options] of targets) apply(getTargetType(key), options);
@@ -248,8 +242,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             // The rows in view come first.
             const measureDistance = ({ line }: { line: number }) => Math.abs(line - editor.selection.active.line) + (editor.visibleRanges.some(({ start, end }) => start.line <= line && line <= end.line) ? 0 : editor.document.lineCount);
             const old = [...rowsAtRest].filter(([, { version }]) => version !== editor.document.version).sort(([, a], [, b]) => measureDistance(a) - measureDistance(b));
-            for (const [key] of old.slice(0, 4)) rowsAtRest.delete(key);
-            if (old.length > 4) typingTimer ??= setTimeout(finishTyping, 30);
+            for (const [key] of old.slice(0, 8)) rowsAtRest.delete(key);
+            if (old.length > 8) typingTimer ??= setTimeout(finishTyping, 70);
         }
         scheduleDraw();
     };
