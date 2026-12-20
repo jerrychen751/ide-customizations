@@ -58,8 +58,6 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     // Text that the mouse selected does not move, because the button can still be down.
     let isMouseSelection = false;
     let typingTimer: NodeJS.Timeout | undefined;
-    // How many milliseconds the last drawing took that was not in the middle of typing.
-    let fullTime = 0;
     let highlighter: CodeHighlighter | undefined;
     let isDisposed = false;
     let pendingDraw: NodeJS.Immediate | undefined;
@@ -203,7 +201,6 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         if (isDisposed) return;
         pendingDraw ??= setImmediate(() => {
             pendingDraw = undefined;
-            const startedAt = performance.now();
             for (const editor of vscode.window.visibleTextEditors) {
                 // An error in one editor leaves the others drawn.
                 try {
@@ -212,7 +209,6 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                     reportError(error);
                 }
             }
-            if (!typingTimer) fullTime = performance.now() - startedAt;
             // Each keystroke in a formula or a table makes new images and new rules with types of their own. The old ones go after the new ones are there, so that no row is without its rule in between.
             const used = new Set(vscode.window.visibleTextEditors.flatMap((editor) => [...(drawn.get(editor)?.keys.keys() ?? []), ...(drawn.get(editor)?.rules ?? [])]));
             for (const types of [sizedTypes, backgroundTypes, rowTypes, changingRuleTypes]) {
@@ -337,12 +333,12 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                     edits.lines = { from: Math.min(edits.lines.from, start.line), to: Math.max(edits.lines.to, end.line) };
                 }
             }
-            // For a moment after an edit, the rows of a table that the edit left alone keep their click targets, and the rows out of view their pictures. Typing is slow in a long table when every key changes them. In a short table the moment is too short for a click.
+            // For a moment after an edit, the rows of a table that the edit left alone keep their click targets, and the rows out of view their pictures. Typing is slow in a long table when every key changes them. The moment is longer than the time between two keys, so that the full drawing does not hold up the next one, and shorter than the way of a hand from the keys to the mouse.
             clearTimeout(typingTimer);
             typingTimer = setTimeout(() => {
                 typingTimer = undefined;
                 scheduleDraw();
-            }, Math.min(300, Math.max(50, fullTime * 8)));
+            }, 400);
             scheduleDraw();
         }),
         vscode.workspace.onDidChangeConfiguration((event) => {
