@@ -160,14 +160,20 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const revealCursor = (editor: vscode.TextEditor) => {
         const { document, selection } = editor;
         const place = findCell(findDrawnTables(editor), document.offsetAt(selection.active));
-        if (!place) return editor.revealRange(new vscode.Range(selection.active, selection.active));
+        if (!place) return revealPlace(editor, selection.active);
         const { rows } = place.table;
         // Showing a range of several lines would scroll a wide table back to its left end, and this command only scrolls up and down.
         for (const offset of [rows[place.row - 1]?.to, rows[place.row + 1]?.from]) {
             if (offset === undefined || editor.visibleRanges.some((range) => range.contains(document.positionAt(offset)))) continue;
             void vscode.commands.executeCommand('revealLine', { lineNumber: document.positionAt(offset).line });
         }
-        editor.revealRange(new vscode.Range(selection.active, selection.active));
+        revealPlace(editor, selection.active);
+    };
+
+    // Where VS Code wraps a row, it takes a place alone for the end of the line above, which can be far to the left. Together with the character behind it, the place is in the line below. A character that can be hidden has no width to show.
+    const revealPlace = (editor: vscode.TextEditor, position: vscode.Position) => {
+        const next = position.translate(0, 1);
+        editor.revealRange(new vscode.Range(position, /[^\s|*_`~[$<!\\]/.test(editor.document.getText(new vscode.Range(position, next))) ? next : position));
     };
 
     // Carries out a plan, starting from where the plans before it lead. False when no cursor is in a drawn table, or when there is no plan because the key is for VS Code. By then the editor has done all that came before.
@@ -235,15 +241,18 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             placed = [];
             if (target !== wanted) continue;
             revealCursor(editor);
-            if (isEdited) revealInDrawing(editor);
+            if (isEdited) void revealInDrawing(editor);
             return;
         }
     };
 
-    // VS Code scrolls sideways to a cursor as soon as the text has changed, before the table is drawn with it.
-    const revealInDrawing = (editor: vscode.TextEditor) => {
+    // VS Code scrolls sideways to a cursor as soon as the text has changed, before the table is drawn with it. A letter that is typed in the meantime brings a call of its own. The place in front of it is far to the left until the table is drawn with it, so a call that comes too late would throw the view there.
+    const revealInDrawing = async (editor: vscode.TextEditor) => {
+        const { document, selection } = editor;
+        const { version } = document;
         redraw();
-        setImmediate(() => editor.revealRange(new vscode.Range(editor.selection.active, editor.selection.active)));
+        await catchUp();
+        if (document.version === version && editor.selection.isEqual(selection)) revealPlace(editor, selection.active);
     };
 
     const moveLandings = ({ document, contentChanges }: vscode.TextDocumentChangeEvent) => {
@@ -406,8 +415,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         for (const offset of [place.table.rows[place.row].cells[place.column + 1]?.from ?? edge ?? place.cell.to, place.cell.from, active]) {
             await new Promise((resolve) => setTimeout(resolve, 30));
             if (!editor.selection.isEqual(selection!)) return;
-            const position = document.positionAt(offset);
-            editor.revealRange(new vscode.Range(position, position));
+            revealPlace(editor, document.positionAt(offset));
         }
     };
 
@@ -1145,7 +1153,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (kind === vscode.TextEditorSelectionChangeKind.Mouse && snapped.length === 1 && snapped[0].anchor === snapped[0].active) revealCursor(editor);
         }
         updateContext();
-        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) revealInDrawing(editor);
+        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) void revealInDrawing(editor);
         tableCount = editor?.document.languageId === 'markdown' ? listTables(parseDocument(editor.document)).length : 0;
         if (goals && editor?.selections.map(({ active }) => editor.document.offsetAt(active)).join() !== goals.actives.join()) goals = undefined;
         const { active } = editor?.selection ?? {};
@@ -1188,7 +1196,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             const editor = vscode.window.activeTextEditor;
             if (document !== editor?.document) return;
             // Undo and Redo move the cursor after the change, and then it can go to a cell from there. The second answer comes after both.
-            if (reason !== undefined) void catchUp().then(catchUp).then(() => !target && contexts.get('inMarkdownTable') && revealInDrawing(editor));
+            if (reason !== undefined) void catchUp().then(catchUp).then(() => (!target && contexts.get('inMarkdownTable') ? revealInDrawing(editor) : undefined));
             // The cursor follows an edit in a moment of its own. An edit that moves no cursor can still change what is next to it, or take away the line above a table that the cursor was in.
             pendingContext ??= setImmediate(async () => {
                 pendingContext = undefined;
