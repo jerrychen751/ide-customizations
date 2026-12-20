@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { learnClassNames, selectPart } from './class-names.ts';
 import { drawMarkup, type Drawing, type Renderers, type TokenStyle } from './draw.ts';
 import type { CodeHighlighter } from './highlighter.ts';
 import { createImageLocator } from './images.ts';
@@ -29,6 +30,9 @@ interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 
 const MARGIN = 300;
 const TARGET_MARGIN = 40;
 
+// The rules for tables name the classes of decorations, so the names come first.
+export const prepare = learnClassNames;
+
 export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const markupTypes = createMarkupTypes();
     const sizedTypes = new Map<string, vscode.TextEditorDecorationType>();
@@ -45,13 +49,13 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     // The targets for whole rows come after their place, because a click target of a cell can come before the same place.
     const rowStartType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
     const rowEndType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleLines(`.ced-${rowStartType.key}-4`, `.ced-${rowEndType.key}-4`))));
+    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleLines(selectPart(rowStartType, 4), selectPart(rowEndType, 4)))));
     const columnButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleColumnButton()) } });
     const rowButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, before: { contentText: '', ...injectCss(styleRowButton()) } });
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleButtons(`.ced-${columnButtonType.key}-4`, `.ced-${rowButtonType.key}-3`))));
+    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleButtons(selectPart(columnButtonType, 4), selectPart(rowButtonType, 3)))));
     // Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
-    const quoteLine = `.ced-${markupTypes.get('quoteLine')!.key}-1`;
-    const quoteRow = `.view-line:not(:has(> span > .ced-${markupTypes.get('quoteStart')!.key}-1)) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
+    const quoteLine = selectPart(markupTypes.get('quoteLine')!, 1);
+    const quoteRow = `.view-line:not(:has(> span > ${selectPart(markupTypes.get('quoteStart')!, 1)})) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
     ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(`${quoteRow} { margin-left: 8px; } ${quoteRow}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`)));
     const parsed = new WeakMap<vscode.TextDocument, { version: number; markups: Markup[] }>();
     const drawn = new WeakMap<vscode.TextEditor, DrawnState>();
@@ -101,11 +105,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         for (const [css, { range, preferred }] of backgrounds) {
             const hiding = preferred.length > 0 ? `.view-overlays:has(${preferred.map((other) => backgroundNames.get(other)).join()}) & { display: none; }` : '';
             const type = getType(backgroundTypes, `${css} ${hiding}`, (rule) => ({ backgroundColor: `transparent; ${rule}` }));
-            backgroundNames.set(css, `.ced-${type.key}-0`);
+            backgroundNames.set(css, selectPart(type, 0));
             apply(type, [{ range }]);
         }
         // The rules name what they are for by its table and its row. What is not drawn has no elements that a rule could mean.
-        const names = new Map([['start', `.ced-${rowStartType.key}-4`], ['end', `.ced-${rowEndType.key}-4`], ['formula', `:is(.ced-${markupTypes.get('formula')!.key}-3, .ced-${markupTypes.get('formula')!.key}-4)`]]);
+        const names = new Map([['start', selectPart(rowStartType, 4)], ['end', selectPart(rowEndType, 4)], ['formula', `:is(${selectPart(markupTypes.get('formula')!, 3)}, ${selectPart(markupTypes.get('formula')!, 4)})`]]);
         const addRule = (css: string) => {
             const type = getType(changingRuleTypes, css.replace(/<([a-z]+[\d ]*)>/g, (_name, name: string) => names.get(name) ?? (name.startsWith('piece') ? nameTarget(name) : ':not(*)')), (rule) => injectCss(rule));
             rules.add(type);
@@ -114,28 +118,28 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         for (const [key, { css, ranges }] of tableSources) {
             const type = getType(rowTypes, `${number} ${key} source`, () => ({ letterSpacing: '0px' }));
             apply(type, ranges);
-            addRule(`.ced-${type.key}-1:not(&) { ${css} }`);
+            addRule(`${selectPart(type, 1)}:not(&) { ${css} }`);
         }
         for (const [key, { places, lineStyle, range }] of rowSources) {
             // The letter spacing makes VS Code measure the line, as it does for other hidden text. VS Code remembers where it found the characters of a line for as long as it keeps the line, so a row whose click targets move gets a new type, for which VS Code makes the lines of the row anew.
             const type = getType(rowTypes, `${number} ${key} ${places}`, () => ({ letterSpacing: '0px', ...injectCss(places) }));
-            names.set(`row ${key}`, `.ced-${type.key}-1`);
+            names.set(`row ${key}`, selectPart(type, 1));
             apply(type, [{ range }]);
-            if (lineStyle) addRule(`.ced-${type.key}-1:not(&) { ${lineStyle} }`);
+            if (lineStyle) addRule(`${selectPart(type, 1)}:not(&) { ${lineStyle} }`);
         }
         const getPictureType = (key: string, css: string) => getType(rowTypes, `${number} ${key}`, () => ({ backgroundColor: `transparent; ${css}` }));
         // The picture from the first line of a row has the key of the one from the last line but for the last word, and comes before it.
-        const nameTop = (key: string) => `.ced-${rowTypes.get(`${number} ${key.replace(/bottom$/, 'top')}`)!.key}-0`;
+        const nameTop = (key: string) => selectPart(rowTypes.get(`${number} ${key.replace(/bottom$/, 'top')}`)!, 0);
         for (const [key, { css, range }] of rowPictures) {
             const type = getPictureType(key, css.replaceAll('<top>', () => nameTop(key)));
             const part = key.replace(/(\d+) \w+$/, (_row, row: string) => `${Math.floor(Number(row) / PART_SIZE)}`);
-            names.set(`part ${part}`, [names.get(`part ${part}`), `.ced-${type.key}-0`].filter(Boolean).join());
+            names.set(`part ${part}`, [names.get(`part ${part}`), selectPart(type, 0)].filter(Boolean).join());
             apply(type, [{ range }]);
         }
         for (const [key, { css, range }] of carets) {
             const type = getPictureType(key, '');
             apply(type, [{ range }]);
-            addRule(`.cdr.ced-${type.key}-0:not(&) { ${css.replaceAll('<top>', () => nameTop(key))} }`);
+            addRule(`.cdr${selectPart(type, 0)}:not(&) { ${css.replaceAll('<top>', () => nameTop(key))} }`);
         }
         // A picture is a long text, so its rule is made anew only when the picture or the rows that show it change.
         const partRules: DrawnState['partRules'] = new Map();
@@ -170,7 +174,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         return type;
     };
 
-    const nameTarget = (key: string) => `.ced-${getTargetType(key).key}-${styleTarget(key).before === undefined ? 1 : 3}`;
+    const nameTarget = (key: string) => selectPart(getTargetType(key), styleTarget(key).before === undefined ? 1 : 3);
 
     const getType = (types: Map<string, vscode.TextEditorDecorationType>, key: string, createOptions: (key: string) => vscode.DecorationRenderOptions) => {
         let type = types.get(key);
