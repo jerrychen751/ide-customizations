@@ -1,4 +1,4 @@
-import type { Span, Table, TableCell } from './markup.ts';
+import { collectMarkup, listTables, type Span, type Table, type TableCell } from './markup.ts';
 import { measureCharacter } from './table-layout.ts';
 
 export interface CellPlace {
@@ -209,6 +209,7 @@ export function coverText(text: string, tables: Table[], { from, to }: Span): (E
         if (part.from < part.to) parts.push({ ...part, ...(row ? keepCell(text, row, part) : { text: '', cursor: 0 }) });
     };
     let start = from;
+    let isIndented = false;
     for (const table of tables) {
         const { top, bottom } = findEdges(text, table);
         if (bottom < from || top > to || (from <= top && bottom <= to)) continue;
@@ -217,11 +218,12 @@ export function coverText(text: string, tables: Table[], { from, to }: Span): (E
             for (const cell of row.cells) add({ from: Math.max(from, cell.room.from), to: Math.min(to, to > cell.room.to || from < cell.room.from ? findPadding(cell) : cell.room.to) }, row);
         }
         start = bottom + (text[bottom] === '\r' ? 2 : 1);
+        isIndented = readPrefix(table.rows.at(-1)!.lines[0]) !== '';
     }
-    // The rest of a line of a quote stays in the quote.
+    // The rest of a line stays in the quote or in the list that the table is in.
     const lineStart = text.lastIndexOf('\n', to - 1) + 1;
     const prefix = start > from && lineStart >= start ? readPrefix(text.slice(lineStart, to)) : '';
-    if (start < to) parts.push({ from: start, to, text: prefix.includes('>') ? prefix : '', cursor: 0 });
+    if (start < to) parts.push({ from: start, to, text: isIndented ? prefix : '', cursor: 0 });
     return parts;
 }
 
@@ -237,12 +239,17 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
     };
     const lineEnd = findLineEnd(text);
     const readLineAbove = (source: string, start: number) => source.slice(source.lastIndexOf('\n', start - 2) + 1, start).trimEnd();
-    // A whole table that goes in right above a text would take it in as a row. In a block of code it is no table.
-    const added = edits.filter(({ text: written }) => written.endsWith('\n') && written.split('\n').some(isDashes) && written.split('\n').at(-2)!.includes('|')).flatMap((edit) => {
-        const from = move(edit.from) + edit.text.length;
-        const line = /^[^\r\n]*/.exec(result.slice(from))![0].trim();
-        const isInCode = (result.slice(0, from).match(/^[ \t>]*(```|~~~)/gm)?.length ?? 0) % 2 === 1;
-        return isRow(line) && !line.includes('|') && !isInCode ? [{ from, to: from, text: lineEnd, isAboveCursor: true }] : [];
+    // A whole table that goes in right above a text, or in front of it, would take it in as a row.
+    const added = edits.filter(({ text: written }) => written.split('\n').some((line, i, lines) => i > 0 && isDashes(line) && lines[i - 1].includes('|'))).flatMap((edit) => {
+        const end = move(edit.from) + edit.text.length;
+        const table = listTables(collectMarkup(result)).find((candidate) => findEdges(result, candidate).top < end && end <= findEdges(result, candidate).bottom);
+        if (!table) return [];
+        const isLineEnd = edit.text.endsWith('\n');
+        const rest = /^[^\r\n]*/.exec(result.slice(end))![0];
+        const prefix = readPrefix(table.rows.at(-1)!.lines[0]);
+        if (!isLineEnd && rest.trim()) return rest.includes('|') ? [] : [{ from: end, to: end, text: `${lineEnd}${prefix.trimEnd()}${lineEnd}${prefix}`, isAboveCursor: false }];
+        const below = isLineEnd ? { start: end, line: rest } : readLineBelow(result, end + rest.length);
+        return below.start >= findEdges(result, table).bottom || below.line.includes('|') ? [] : [{ from: below.start, to: below.start, text: `${readPrefix(below.line).trimEnd()}${lineEnd}`, isAboveCursor: isLineEnd }];
     });
     return tables.flatMap((table) => {
         const { top, bottom } = findEdges(text, table);

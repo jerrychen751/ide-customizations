@@ -213,6 +213,13 @@ test('keeps a table apart from the text next to it', () => {
     assert.equal(separate('Text.\n\n«»Next.', rows), `Text.\n\n${rows}\nNext.`);
     assert.equal(separate('Text.\n\n«»# Next', rows), `Text.\n\n${rows}# Next`);
     assert.equal(separate('```\n«»Next.\n```', rows), `\`\`\`\n${rows}Next.\n\`\`\``);
+    assert.equal(separate('```js``` is code\n\n«»Next.', rows), `\`\`\`js\`\`\` is code\n\n${rows}\nNext.`);
+    assert.equal(separate('| a | b |\n| --- | --- «»|\nfoo\n| c | d |', '| --- '), '| a | b |\n| --- | --- | --- |\nfoo\n| c | d |');
+    // A copied table can come without a line break at its end.
+    assert.equal(separate('Text.\n«»\nNext.', rows.trimEnd()), `Text.\n${rows}\nNext.`);
+    assert.equal(separate('Text.\n\n«»Next.', rows.trimEnd()), `Text.\n\n${rows}\nNext.`);
+    assert.equal(separate('Text.\n\n«»', rows.trimEnd()), `Text.\n\n${rows.trimEnd()}`);
+    assert.equal(separate('> Text.\n«»> Next.', rows.replace(/^(?=.)/gm, '> ')), `> Text.\n${rows.replace(/^(?=.)/gm, '> ')}>\n> Next.`);
     assert.equal(separate(`${rows.trimEnd()}«\n\n»${rows}`, ''), `${rows}\n${rows}`);
     assert.equal(separate(`${rows}«»\n${rows}`, '| e | f |'), `${rows}| e | f |\n\n${rows}`);
     const held = (marked: string, isForward: boolean) => findHeldTable(marked.replace('^', ''), listTables(collectMarkup(marked.replace('^', ''))), marked.indexOf('^'), isForward) !== undefined;
