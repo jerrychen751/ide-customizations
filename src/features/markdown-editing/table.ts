@@ -106,10 +106,15 @@ export function createTableRenderer({ foreground, background, link, muted, curso
         // The colors and the formulas can arrive after the first drawing.
         const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], id, overhang, metrics, metrics.findWrapColumn(minColumns), metrics.findWrapColumn(maxColumns), tokens.length, formulas?.definitions, columnsBefore, [...marks.map(({ active, from, to }) => [active, from, to]), ...cursors.filter(({ from, to }) => from <= table.to && to >= table.from).map(({ from, to }) => [from, to])].map((offsets) => offsets.map((offset) => Math.max(-1, Math.min(offset, table.to + 1) - table.from)))]);
         const known = cache.get(key);
-        if (known) return known.table;
+        if (known) {
+            // The tables that were used last are the last ones to go.
+            cache.delete(key);
+            cache.set(key, known);
+            return known.table;
+        }
         // Each keystroke and each move of the cursor in a table draws it again, and a long table takes a few megabytes.
         for (const [oldKey, { size }] of cache) {
-            if (cacheSize < 50_000_000) break;
+            if (cacheSize < 25_000_000) break;
             cache.delete(oldKey);
             cacheSize -= size;
         }

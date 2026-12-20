@@ -68,29 +68,11 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     const drawnTables = new Map<Table, DrawnTable>();
     const formulas = findFormulaRenderer?.(markups.flatMap(({ tex }) => tex ?? []));
     const text = document.getText();
-    const settings = vscode.workspace.getConfiguration('editor', document);
-    const lineSetting = settings.get<number>('lineHeight', 0);
-    // The height of a line in em, by VS Code's own rules: 0 means automatic, a small number is a multiple of the font size instead of pixels, and the height is in whole pixels.
-    const automatic = process.platform === 'darwin' ? 1.5 : 1.35;
-    const fontSize = settings.get<number>('fontSize', 12);
-    const lineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting) / fontSize;
-    const wordWrapColumn = settings.get<number>('wordWrapColumn', 80);
-    const wordWrap = settings.get<string>('wordWrap', 'on');
+    const { metrics, wordWrap, wordWrapColumn } = readMetrics(document);
+    const { fontSize } = metrics;
+    // In em.
+    const lineHeight = metrics.lineHeight / fontSize;
     const isWrapped = wordWrap !== 'off';
-    const metrics: EditorMetrics = {
-        fontFamily: settings.get<string>('fontFamily', 'monospace'),
-        fontSize,
-        lineHeight: lineHeight * fontSize,
-        tabSize: settings.get<number>('tabSize', 4),
-        // VS Code leaves two pixels free beside the scroll bar.
-        rightMargin: settings.get<number>('scrollbar.verticalScrollbarSize', 14) + 2,
-        findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
-        // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
-        styleContainer: (layer, name = '&') => `${isWrapped ? `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }` : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }`,
-        // VS Code draws a cursor of no width as two pixels.
-        cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
-        cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
-    };
 
     const hidden: Span[] = [];
     // The formulas in the text, by where they start, with their width in columns. The first character of each takes clicks.
@@ -365,6 +347,34 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         }
     }
     return drawing;
+}
+
+// The functions in the metrics live as long as the tables that are kept, so they are made here, away from the rest of a drawing.
+function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; wordWrap: string; wordWrapColumn: number } {
+    const settings = vscode.workspace.getConfiguration('editor', document);
+    const lineSetting = settings.get<number>('lineHeight', 0);
+    // VS Code's own rules for the height of a line: 0 means automatic, a small number is a multiple of the font size instead of pixels, and the height is in whole pixels.
+    const automatic = process.platform === 'darwin' ? 1.5 : 1.35;
+    const fontSize = settings.get<number>('fontSize', 12);
+    const lineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting);
+    const wordWrapColumn = settings.get<number>('wordWrapColumn', 80);
+    const wordWrap = settings.get<string>('wordWrap', 'on');
+    const isWrapped = wordWrap !== 'off';
+    const metrics: EditorMetrics = {
+        fontFamily: settings.get<string>('fontFamily', 'monospace'),
+        fontSize,
+        lineHeight,
+        tabSize: settings.get<number>('tabSize', 4),
+        // VS Code leaves two pixels free beside the scroll bar.
+        rightMargin: settings.get<number>('scrollbar.verticalScrollbarSize', 14) + 2,
+        findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
+        // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
+        styleContainer: (layer, name = '&') => `${isWrapped ? `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }` : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }`,
+        // VS Code draws a cursor of no width as two pixels.
+        cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
+        cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
+    };
+    return { metrics, wordWrap, wordWrapColumn };
 }
 
 function isTouching(a: Span, b: Span): boolean {
