@@ -471,6 +471,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 for (const [column, content] of cells.entries()) {
                     if (!content) continue;
                     const { units } = content;
+                    for (const { kind, from, to } of table.rows[row].cells[column].inside) if (kind === 'image') addTarget(from, to, 'picture');
                     // A cell without text is one box.
                     if (units.length === 0) addTarget(content.span.from, content.span.from, `cell ${column}`);
                     else pieces[column].forEach((first, k) => {
@@ -702,11 +703,11 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
                 &:hover { z-index: 3; }
             }`),
             // The first stretch of a piece that starts its line reaches to the left edge of the cell. The target for the whole row can be between the two.
-            // VS Code puts its tooltip for a link next to the source of the link, which can be right over the drawn link, where it takes the clicks. So none shows in a table, also in the moment after the mouse leaves the link, when VS Code still keeps it. One that just appeared lets the mouse through, until the browser has looked again at what is under the mouse.
+            // VS Code puts its tooltip for a link next to the source of the link, which can be right over the drawn link, where it takes the clicks. So none shows in a table, except the one with the preview of a picture, also in the moment after the mouse leaves the link, when VS Code still keeps it. One that just appeared lets the mouse through, until the browser has looked again at what is under the mouse.
             rules: (target, nameTarget) => `${drawn(`:is(${nameTarget('marker 0')}, ${nameTarget('marker 0')} + :empty) + ${target}:not(:empty):not(&) { --fp: calc(${isStart} * (var(--x) - var(--e))); }`)}
                 ${tooltip}:not(&) { transition: opacity 0s 0.5s, pointer-events 0s 0.5s allow-discrete; }
                 ${tooltip} > .monaco-hover:not(&) { transition: pointer-events 0s 0.1s allow-discrete; @starting-style { pointer-events: none; } }
-                .monaco-editor:has(${target}:is(.detected-link, .detected-link-active):hover) > ${tooltip}:not(&) { opacity: 0; pointer-events: none; transition: none; }`,
+                .monaco-editor:has(${target}:is(.detected-link, .detected-link-active):not(${nameTarget('picture')}):hover) > ${tooltip}:not(&) { opacity: 0; pointer-events: none; transition: none; }`,
         };
         // The place between two pieces, where the second one starts. The numbers are the ones of that piece.
         case 'edge': return { source: `--next: calc(var(--l${first}) + 1px + (var(--pad) + mod(var(--v${first}-${second}), 4096) / 2) * 1ch);` };
@@ -720,6 +721,8 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         case 'end': return { source: change(`width: 0; margin-left: -0.4px; padding-left: 0; overflow: hidden; letter-spacing: -1ch; text-indent: ${first === 1 ? '-1.25px' : '-99999px'};`) };
         // The first drawn character behind a hidden symbol, half a pixel to the right, with its right edge where it was. A box reaches one pixel into the box to its left, and at a symbol that pixel is the last one of another place, so this box reaches only half a pixel: a pixel then belongs to the character that most of it is on. The half pixel also keeps the places in front of a symbol of one character and behind it apart: VS Code rounds what it measures to whole pixels, and on a line of plain English it moves a place by up to a pixel to where a letter of the normal width would be.
         case 'behind': return { source: change('left: calc(var(--x) + 0.5px); clip-path: inset(0 0.5px 0 0);') };
+        // The source of a picture. It has no look of its own.
+        case 'picture': return { source: '--picture: 1;' };
         // A place where the layout of the source starts anew. The number is twice the columns in front of the place in its piece.
         case 'marker': return { before: `content: '\\A\\200B'; display: var(--i, none); padding-right: ${first / 2}ch; font-size: var(--f); vertical-align: top; white-space: pre;` };
         // A character that may not be one column wide, in a box of the width that it has in the picture. The number is that width in columns.
