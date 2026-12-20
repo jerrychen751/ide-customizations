@@ -691,8 +691,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const isOuterSpace = isSpace && (at < cell.from || at >= cell.to);
                     // The last character that is drawn in front of this one, and the next one of the source.
                     const [before, after] = [text[(units.at(-1)?.end ?? cell.from) - 1], text[at + 1]];
-                    // A long word can go on in the next line behind a dash or a slash, but not in the middle of a date, a number such as 3/4, an arrow or an option such as --dry-run, and not right behind the ~ or the dots that a path starts with.
-                    const isBreak = /[/-]/.test(segment) && !/[\s|([{"'<-]/.test(before) && !/[/>-]/.test(after) && !(/\d/.test(after) && (segment === '-' || /\d/.test(before))) && !/(^|[\s|([{"'`])(-[^\s|`]*|[.~]+)$/.test(text.slice(cell.from, at));
+                    // A long word can go on in the next line behind a dash or a slash, but not a short one with a slash such as TCP/IP or $20/h, not in the middle of a date, a number such as 3/4, an arrow or an option such as --dry-run, and not right behind the ~ or the dots that a path starts with.
+                    const isShort = () => /[^\s|]*$/.exec(text.slice(cell.from, at))![0].length + /^[^\s|]*/.exec(text.slice(at, cell.to))![0].length <= 12;
+                    const isBreak = /[/-]/.test(segment) && !(segment === '/' && isShort()) && !/[\s|([{"'<-]/.test(before) && !/[/>-]/.test(after) && !(/\d/.test(after) && (segment === '-' || /\d/.test(before))) && !/(^|[\s|([{"'`])(-[^\s|`]*|[.~]+)$/.test(text.slice(cell.from, at));
                     units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: isBreak || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
                 }
             }
