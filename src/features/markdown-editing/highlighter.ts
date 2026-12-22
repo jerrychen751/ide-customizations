@@ -132,6 +132,9 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
                 : shiki.loadLanguage(language)
             ).then(() => {
                 if (!isDisposed) loaded.add(language);
+            }).catch((error) => {
+                loading.delete(language);
+                throw error;
             });
             loading.set(language, pending);
         }
@@ -156,37 +159,40 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
 
         const key = `${language}\n${code}`;
         let tokens = cache.get(key);
-        if (!tokens) {
-            const stripped = stripLineNumberPrefixes(code, language);
-            const source = stripped?.code ?? code;
-            const tokenLines = shiki.codeToTokensBase(source, { lang: language as BundledLanguage, theme: theme.name as BundledTheme });
-            const codeTokens: CodeToken[] = [];
-            for (const [lineIndex, lineTokens] of tokenLines.entries()) {
-                const delta = stripped?.lineDeltas[lineIndex] ?? 0;
-                for (const { offset, content, color, fontStyle } of lineTokens) {
-                    // Text in the plain color needs nothing drawn, which also leaves the editor's own bracket colors in place.
-                    if (content.trim() === '' || (color?.toLowerCase() === foreground && !fontStyle)) continue;
-                    // Shiki packs font styles into bit flags: 1 is italic and 2 is bold.
-                    codeTokens.push({
-                        from: offset + delta,
-                        to: offset + delta + content.length,
-                        color: color ?? foreground,
-                        isItalic: Boolean((fontStyle ?? 0) & 1),
-                        isBold: Boolean((fontStyle ?? 0) & 2),
-                    });
-                }
-            }
-            if (stripped) {
-                // Emit explicit foreground tokens for stripped line numbers so VS Code's built-in Markdown grammar cannot color them underneath.
-                for (const { from, to } of stripped.numberSpans) {
-                    codeTokens.push({ from, to, color: foreground, isItalic: false, isBold: false });
-                }
-                codeTokens.sort((a, b) => a.from - b.from);
-            }
-            tokens = codeTokens;
-            if (cache.size >= 200) cache.delete(cache.keys().next().value!);
+        if (tokens) {
+            cache.delete(key);
             cache.set(key, tokens);
+            return tokens;
         }
+        const stripped = stripLineNumberPrefixes(code, language);
+        const source = stripped?.code ?? code;
+        const tokenLines = shiki.codeToTokensBase(source, { lang: language as BundledLanguage, theme: theme.name as BundledTheme });
+        const codeTokens: CodeToken[] = [];
+        for (const [lineIndex, lineTokens] of tokenLines.entries()) {
+            const delta = stripped?.lineDeltas[lineIndex] ?? 0;
+            for (const { offset, content, color, fontStyle } of lineTokens) {
+                // Text in the plain color needs nothing drawn, which also leaves the editor's own bracket colors in place.
+                if (content.trim() === '' || (color?.toLowerCase() === foreground && !fontStyle)) continue;
+                // Shiki packs font styles into bit flags: 1 is italic and 2 is bold.
+                codeTokens.push({
+                    from: offset + delta,
+                    to: offset + delta + content.length,
+                    color: color ?? foreground,
+                    isItalic: Boolean((fontStyle ?? 0) & 1),
+                    isBold: Boolean((fontStyle ?? 0) & 2),
+                });
+            }
+        }
+        if (stripped) {
+            // Emit explicit foreground tokens for stripped line numbers so VS Code's built-in Markdown grammar cannot color them underneath.
+            for (const { from, to } of stripped.numberSpans) {
+                codeTokens.push({ from, to, color: foreground, isItalic: false, isBold: false });
+            }
+            codeTokens.sort((a, b) => a.from - b.from);
+        }
+        tokens = codeTokens;
+        if (cache.size >= 200) cache.delete(cache.keys().next().value!);
+        cache.set(key, tokens);
         return tokens;
     };
 

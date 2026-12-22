@@ -1,0 +1,626 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+type Listener<T> = (event: T) => void;
+
+function createEmitter<T>() {
+    const listeners = new Set<Listener<T>>();
+    return {
+        event(listener: Listener<T>) {
+            listeners.add(listener);
+            return {
+                dispose() {
+                    listeners.delete(listener);
+                },
+            };
+        },
+        fire(value: T) {
+            for (const listener of [...listeners]) listener(value);
+        },
+        count() {
+            return listeners.size;
+        },
+        clear() {
+            listeners.clear();
+        },
+    };
+}
+
+class MockPosition {
+    line: number;
+    character: number;
+    constructor(line: number, character: number) {
+        this.line = line;
+        this.character = character;
+    }
+}
+
+class MockRange {
+    start: MockPosition;
+    end: MockPosition;
+    constructor(startLineOrPos: number | MockPosition, startCharOrEnd: number | MockPosition, endLine?: number, endChar?: number) {
+        if (typeof startLineOrPos === 'number') {
+            this.start = new MockPosition(startLineOrPos, startCharOrEnd as number);
+            this.end = new MockPosition(endLine!, endChar!);
+        } else {
+            this.start = startLineOrPos;
+            this.end = startCharOrEnd as MockPosition;
+        }
+    }
+}
+
+class MockUri {
+    scheme: string;
+    path: string;
+    private raw: string;
+    constructor(raw: string, scheme = 'file', path = raw) {
+        this.raw = raw;
+        this.scheme = scheme;
+        this.path = path;
+    }
+    get fsPath(): string {
+        return this.path;
+    }
+    toString(): string {
+        return this.raw;
+    }
+    static file(filePath: string): MockUri {
+        return new MockUri(`file://${filePath}`, 'file', filePath);
+    }
+    static parse(value: string): MockUri {
+        const scheme = value.split(':', 1)[0] || 'file';
+        return new MockUri(value, scheme, value);
+    }
+    static joinPath(base: MockUri, ...parts: string[]): MockUri {
+        const segments = base.path.split('/').filter(Boolean);
+        for (const part of parts) {
+            for (const segment of part.split('/')) {
+                if (!segment || segment === '.') continue;
+                if (segment === '..') segments.pop();
+                else segments.push(segment);
+            }
+        }
+        const joined = `/${segments.join('/')}`;
+        return new MockUri(`${base.scheme}://${joined}`, base.scheme, joined);
+    }
+}
+
+class MockDisposable {
+    private fn: () => void;
+    constructor(fn: () => void) {
+        this.fn = fn;
+    }
+    dispose() {
+        this.fn();
+    }
+    static from(...items: { dispose: () => void }[]) {
+        return new MockDisposable(() => {
+            for (const item of items) item.dispose();
+        });
+    }
+}
+
+class MockDocumentLink {
+    range: MockRange;
+    target: MockUri | undefined;
+    constructor(range: MockRange, target?: MockUri) {
+        this.range = range;
+        this.target = target;
+    }
+}
+
+const configStore = new Map<string, Record<string, unknown>>();
+const mockFsFiles = new Map<string, Uint8Array>();
+const commandHandlers = new Map<string, (...args: unknown[]) => unknown>();
+const executedCommands: { command: string; args: unknown[] }[] = [];
+const visibleTextEditors: unknown[] = [];
+const mockExtensions: { packageJSON: unknown; extensionUri: MockUri }[] = [];
+let activeTextEditor: unknown;
+let activeNotebookEditor: unknown;
+let activeColorTheme = { kind: 2 };
+let envLogLevel = 3;
+let nextDecorationKey = 'decor';
+let registeredLinkProvider: { provideDocumentLinks: (doc: unknown, token: { isCancellationRequested: boolean }) => Promise<MockDocumentLink[]> } | undefined;
+
+const onDidChangeConfiguration = createEmitter<{ affectsConfiguration: (section: string) => boolean }>();
+const onDidChangeTextDocument = createEmitter<{ document: unknown }>();
+const onDidChangeNotebookDocument = createEmitter<{ notebook: unknown }>();
+const onDidCloseTextDocument = createEmitter<unknown>();
+const onDidCloseNotebookDocument = createEmitter<unknown>();
+const onDidChangeActiveTextEditor = createEmitter<unknown>();
+const onDidChangeActiveNotebookEditor = createEmitter<unknown>();
+const onDidChangeVisibleTextEditors = createEmitter<unknown[]>();
+
+const vscodeMock = {
+    Position: MockPosition,
+    Range: MockRange,
+    Uri: MockUri,
+    Disposable: MockDisposable,
+    DocumentLink: MockDocumentLink,
+    ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
+    LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
+    env: {
+        get logLevel() {
+            return envLogLevel;
+        },
+    },
+    extensions: {
+        get all() {
+            return mockExtensions;
+        },
+    },
+    commands: {
+        async executeCommand(command: string, ...args: unknown[]) {
+            executedCommands.push({ command, args });
+            const handler = commandHandlers.get(command);
+            return handler ? handler(...args) : undefined;
+        },
+    },
+    languages: {
+        registerDocumentLinkProvider(_selector: unknown, provider: typeof registeredLinkProvider) {
+            registeredLinkProvider = provider;
+            return new MockDisposable(() => {
+                if (registeredLinkProvider === provider) registeredLinkProvider = undefined;
+            });
+        },
+    },
+    window: {
+        get visibleTextEditors() {
+            return visibleTextEditors;
+        },
+        get activeTextEditor() {
+            return activeTextEditor;
+        },
+        get activeNotebookEditor() {
+            return activeNotebookEditor;
+        },
+        get activeColorTheme() {
+            return activeColorTheme;
+        },
+        onDidChangeActiveTextEditor: onDidChangeActiveTextEditor.event,
+        onDidChangeActiveNotebookEditor: onDidChangeActiveNotebookEditor.event,
+        onDidChangeVisibleTextEditors: onDidChangeVisibleTextEditors.event,
+        createTextEditorDecorationType() {
+            const key = nextDecorationKey;
+            return { key, dispose() {} };
+        },
+        createOutputChannel() {
+            return { error() {}, dispose() {} };
+        },
+    },
+    workspace: {
+        getConfiguration(section?: string) {
+            const values = configStore.get(section ?? '') ?? {};
+            return {
+                get<T>(key: string, defaultValue?: T): T {
+                    return (key in values ? values[key] : defaultValue) as T;
+                },
+            };
+        },
+        onDidChangeConfiguration: onDidChangeConfiguration.event,
+        onDidChangeTextDocument: onDidChangeTextDocument.event,
+        onDidChangeNotebookDocument: onDidChangeNotebookDocument.event,
+        onDidCloseTextDocument: onDidCloseTextDocument.event,
+        onDidCloseNotebookDocument: onDidCloseNotebookDocument.event,
+        fs: {
+            async readFile(uri: MockUri) {
+                const bytes = mockFsFiles.get(uri.toString());
+                if (!bytes) throw new Error(`ENOENT: ${uri.toString()}`);
+                return bytes;
+            },
+        },
+    },
+};
+
+const vscodeUrl = 'data:text/javascript,export default globalThis.__vscodeHardeningMock;';
+(globalThis as Record<string, unknown>).__vscodeHardeningMock = vscodeMock;
+
+registerHooks({
+    resolve(specifier, context, nextResolve) {
+        if (specifier === 'vscode') return { url: vscodeUrl, shortCircuit: true };
+        return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+        if (url === vscodeUrl) {
+            const names = Object.keys(vscodeMock);
+            const exports = names.map((name) => `export const ${name} = globalThis.__vscodeHardeningMock.${name};`).join('\n');
+            return { format: 'module', source: `${exports}\nexport default globalThis.__vscodeHardeningMock;`, shortCircuit: true };
+        }
+        return nextLoad(url, context);
+    },
+});
+
+const { runFeature } = await import('../src/extension.ts');
+const { activate: activateAutoSave } = await import('../src/features/diff-safe-auto-save/index.ts');
+const { learnClassNames, readLogTail, selectPart } = await import('../src/features/markdown-editing/class-names.ts');
+const { readActiveTheme } = await import('../src/features/markdown-editing/theme.ts');
+const { registerLinkText } = await import('../src/features/markdown-editing/links.ts');
+const { createFormulaCache, findFormulaRenderer } = await import('../src/features/markdown-editing/formula.ts');
+const { loadHighlighter } = await import('../src/features/markdown-editing/highlighter.ts');
+
+function resetMockState() {
+    configStore.clear();
+    mockFsFiles.clear();
+    commandHandlers.clear();
+    executedCommands.length = 0;
+    visibleTextEditors.length = 0;
+    mockExtensions.length = 0;
+    activeTextEditor = undefined;
+    activeNotebookEditor = undefined;
+    activeColorTheme = { kind: 2 };
+    envLogLevel = 3;
+    nextDecorationKey = 'decor';
+    registeredLinkProvider = undefined;
+    onDidChangeConfiguration.clear();
+    onDidChangeTextDocument.clear();
+    onDidChangeNotebookDocument.clear();
+    onDidCloseTextDocument.clear();
+    onDidCloseNotebookDocument.clear();
+    onDidChangeActiveTextEditor.clear();
+    onDidChangeActiveNotebookEditor.clear();
+    onDidChangeVisibleTextEditors.clear();
+}
+
+function flushTurn(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+function createLog() {
+    const errors: unknown[] = [];
+    return {
+        errors,
+        channel: {
+            error: (...args: unknown[]) => errors.push(args),
+            dispose() {},
+        },
+    };
+}
+
+test('extension runFeature aborts stale prepare on rapid toggle and disposes synchronously', async () => {
+    resetMockState();
+    const setting = 'ideCustomizations.testFeature.enabled';
+    configStore.set('', { [setting]: true });
+
+    let loadCount = 0;
+    let activateCount = 0;
+    let disposeCount = 0;
+    const signals: (AbortSignal | undefined)[] = [];
+    const resolvers: (() => void)[] = [];
+
+    const feature = {
+        setting,
+        load: async () => {
+            loadCount++;
+            return {
+                prepare: async (_logFolder: unknown, signal?: AbortSignal) => {
+                    signals.push(signal);
+                    await new Promise<void>((resolve) => {
+                        resolvers.push(resolve);
+                        signal?.addEventListener('abort', () => resolve(), { once: true });
+                    });
+                },
+                activate: () => {
+                    activateCount++;
+                    return new MockDisposable(() => {
+                        disposeCount++;
+                    });
+                },
+            };
+        },
+    };
+
+    const { channel, errors } = createLog();
+    const running = runFeature(feature as never, channel as never, MockUri.file('/logs') as never);
+    await flushTurn();
+    assert.equal(loadCount, 1);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]?.aborted, false);
+
+    // Disable while prepare #1 is still pending -> aborts signal #1 and never activates it.
+    configStore.set('', { [setting]: false });
+    onDidChangeConfiguration.fire({ affectsConfiguration: (key) => key === setting });
+    assert.equal(signals[0]?.aborted, true);
+    await flushTurn();
+    assert.equal(activateCount, 0);
+
+    // Re-enable -> starts fresh prepare #2 and activates once #2 resolves.
+    configStore.set('', { [setting]: true });
+    onDidChangeConfiguration.fire({ affectsConfiguration: (key) => key === setting });
+    await flushTurn();
+    assert.equal(signals.length, 2);
+    assert.equal(signals[1]?.aborted, false);
+    resolvers[1]();
+    await flushTurn();
+    assert.equal(activateCount, 1);
+    assert.equal(disposeCount, 0);
+
+    // Disposing tears down synchronously without waiting for an async tick.
+    running.dispose();
+    assert.equal(disposeCount, 1);
+    assert.deepEqual(errors, []);
+});
+
+test('diff-safe-auto-save handles undefined lenses, invalid delays, close cleanup, and mid-delay disposal', async () => {
+    resetMockState();
+    configStore.set('files', { autoSave: 'off', autoSaveDelay: -50 });
+    const { channel, errors } = createLog();
+
+    // 1. Invalid negative delay falls back to 1000ms; closing document cancels pending timer before it fires.
+    let feature = activateAutoSave(channel as never);
+    const closedDoc = { uri: MockUri.file('/a.md'), isDirty: true, isUntitled: false, isClosed: false, version: 1 };
+    activeTextEditor = { document: closedDoc };
+    onDidChangeTextDocument.fire({ document: closedDoc });
+    onDidCloseTextDocument.fire(closedDoc);
+    feature.dispose();
+
+    // 2. Undefined lenses from executeCodeLensProvider do not throw and still save cleanly with delay 0.
+    resetMockState();
+    configStore.set('files', { autoSave: 'off', autoSaveDelay: 0 });
+    commandHandlers.set('vscode.executeCodeLensProvider', () => undefined);
+    feature = activateAutoSave(channel as never);
+    const doc = { uri: MockUri.file('/b.md'), isDirty: true, isUntitled: false, isClosed: false, version: 1 };
+    activeTextEditor = { document: doc };
+    onDidChangeTextDocument.fire({ document: doc });
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.ok(executedCommands.some((entry) => entry.command === 'workbench.action.files.saveWithoutFormatting'));
+    feature.dispose();
+
+    // 3. Disposing while executeCodeLensProvider is in flight suppresses saveWithoutFormatting.
+    resetMockState();
+    configStore.set('files', { autoSave: 'off', autoSaveDelay: 0 });
+    let releaseLenses: (() => void) | undefined;
+    commandHandlers.set('vscode.executeCodeLensProvider', () => new Promise<undefined>((resolve) => {
+        releaseLenses = () => resolve(undefined);
+    }));
+    feature = activateAutoSave(channel as never);
+    const midDoc = { uri: MockUri.file('/c.md'), isDirty: true, isUntitled: false, isClosed: false, version: 1 };
+    activeTextEditor = { document: midDoc };
+    onDidChangeTextDocument.fire({ document: midDoc });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(releaseLenses, 'expected CodeLens query to start');
+    feature.dispose();
+    releaseLenses();
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(executedCommands.some((entry) => entry.command === 'workbench.action.files.saveWithoutFormatting'), false);
+
+    // 4. NaN / Infinity / huge delays are safely clamped without throwing.
+    for (const badDelay of [Number.NaN, Number.POSITIVE_INFINITY, 9_000_000_000, 'invalid']) {
+        configStore.set('files', { autoSave: 'off', autoSaveDelay: badDelay });
+        const check = activateAutoSave(channel as never);
+        onDidChangeTextDocument.fire({ document: midDoc });
+        check.dispose();
+    }
+    assert.deepEqual(errors, []);
+});
+
+test('class-names readLogTail bounds multi-MB files, tolerates ENOENT and rotation, and learnClassNames retries after abort', async () => {
+    resetMockState();
+    const dir = await mkdtemp(join(tmpdir(), 'ide-custom-log-'));
+    try {
+        // Missing file returns empty string.
+        assert.equal(await readLogTail(join(dir, 'missing.log'), 0), '');
+
+        // Multi-MB log reads only the bounded 64 KB tail.
+        const bigLog = join(dir, 'big.log');
+        const filler = 'x'.repeat(2 * 1024 * 1024);
+        const marker = 'MARKER-AT-END';
+        await writeFile(bigLog, filler + marker);
+        const tail = await readLogTail(bigLog, 0);
+        assert.equal(Buffer.byteLength(tail, 'utf8'), 64 * 1024);
+        assert.ok(tail.endsWith(marker));
+
+        // Rotation (size < offset) falls back to reading from 0.
+        const rotatedLog = join(dir, 'rotated.log');
+        await writeFile(rotatedLog, 'fresh-entry');
+        assert.equal(await readLogTail(rotatedLog, 50_000), 'fresh-entry');
+
+        // Aborting learnClassNames while waiting for visible editors disposes listener and resets memoization for retry.
+        const logFolder = MockUri.file(join(dir, 'ext'));
+        const controller = new AbortController();
+        const firstAttempt = learnClassNames(logFolder as never, controller.signal);
+        assert.equal(onDidChangeVisibleTextEditors.count(), 1);
+        controller.abort();
+        await firstAttempt;
+        assert.equal(onDidChangeVisibleTextEditors.count(), 0);
+
+        // Retry with a visible editor and regex metacharacters in type.key learns the numeric prefix from exthost.log.
+        const exthostLog = join(dir, 'exthost.log');
+        nextDecorationKey = 'k.a+b';
+        visibleTextEditors.push({
+            setDecorations() {
+                void writeFile(exthostLog, 'warning: unknown decoration 42-k.a+b\n');
+            },
+        });
+        await learnClassNames(logFolder as never);
+        assert.equal(selectPart({ key: 'myKey' } as never, 1), '.ced-42-myKey-1');
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
+test('theme readActiveTheme caps deep/cyclic includes, tolerates malformed JSON, and falls back to built-in theme', async () => {
+    resetMockState();
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const extUri = MockUri.file('/ext');
+
+    // 1. Cyclic include terminates and merges colors cleanly.
+    configStore.set('', { 'workbench.colorTheme': 'Cyclic' });
+    mockExtensions.push(
+        {
+            extensionUri: extUri,
+            packageJSON: {
+                contributes: {
+                    themes: [
+                        { id: 123, label: 'Invalid', path: './bad.json' },
+                        { label: 'Cyclic', path: './themes/a.json' },
+                        { label: 'Deep', path: './themes/d0.json' },
+                        { label: 'Broken', path: './themes/missing.json' },
+                        { label: 'Malformed', path: './themes/malformed.json' },
+                        { label: 'Visual Studio Dark', path: './themes/vs-dark.json' },
+                    ],
+                },
+            },
+        },
+    );
+    mockFsFiles.set(MockUri.joinPath(extUri, 'themes/a.json').toString(), encode(JSON.stringify({ include: './b.json', colors: { a: '#111' } })));
+    mockFsFiles.set(MockUri.joinPath(extUri, 'themes/b.json').toString(), encode(JSON.stringify({ include: './a.json', colors: { b: '#222' } })));
+    const cyclic = await readActiveTheme();
+    assert.equal(cyclic?.name, 'Cyclic');
+    assert.deepEqual(cyclic?.colors, { b: '#222', a: '#111' });
+
+    // 2. Deep include chain (>16) stops at MAX_INCLUDE_DEPTH without stack overflow.
+    for (let i = 0; i < 25; i++) {
+        mockFsFiles.set(
+            MockUri.joinPath(extUri, `themes/d${i}.json`).toString(),
+            encode(JSON.stringify({ include: `./d${i + 1}.json`, colors: { [`c${i}`]: '#fff' } })),
+        );
+    }
+    configStore.set('', { 'workbench.colorTheme': 'Deep' });
+    const deep = await readActiveTheme();
+    assert.equal(deep?.colors.c0, '#fff');
+    assert.equal(deep?.colors.c15, '#fff');
+    assert.equal(deep?.colors.c20, undefined);
+
+    // 3. Malformed JSON / non-object colors returns empty colors safely without throwing.
+    mockFsFiles.set(MockUri.joinPath(extUri, 'themes/malformed.json').toString(), encode('null'));
+    configStore.set('', { 'workbench.colorTheme': 'Malformed' });
+    const malformed = await readActiveTheme();
+    assert.equal(malformed?.name, 'Malformed');
+    assert.deepEqual(malformed?.colors, {});
+    assert.deepEqual(malformed?.tokenColors, []);
+
+    // 4. Missing primary theme file falls back to Visual Studio Dark.
+    mockFsFiles.set(MockUri.joinPath(extUri, 'themes/vs-dark.json').toString(), encode(JSON.stringify({ colors: { 'editor.foreground': '#ddd' }, tokenColors: [] })));
+    configStore.set('', { 'workbench.colorTheme': 'Broken' });
+    const fallback = await readActiveTheme();
+    assert.equal(fallback?.name, 'Visual Studio Dark');
+    assert.equal(fallback?.colors['editor.foreground'], '#ddd');
+
+    // 5. Missing colorTheme setting still falls back to Visual Studio Dark without throwing.
+    configStore.set('', {});
+    const unsetFallback = await readActiveTheme();
+    assert.equal(unsetFallback?.name, 'Visual Studio Dark');
+});
+
+test('links registerLinkText tolerates undefined link provider results and respects cancellation', async () => {
+    resetMockState();
+    const doc = {
+        uri: MockUri.file('/doc.md'),
+        offsetAt: (pos: MockPosition) => pos.character,
+        positionAt: (offset: number) => new MockPosition(0, offset),
+    };
+    const disposable = registerLinkText(() => [
+        { kind: 'link', from: 1, to: 5 },
+        { kind: 'link', from: 1, to: 5, wholeLink: { from: 0, to: 20 } },
+    ]);
+    try {
+        assert.ok(registeredLinkProvider);
+
+        // Pre-cancelled token returns immediately without invoking executeLinkProvider.
+        const cancelled = await registeredLinkProvider.provideDocumentLinks(doc, { isCancellationRequested: true });
+        assert.deepEqual(cancelled, []);
+        assert.equal(executedCommands.length, 0);
+
+        // Undefined return from executeLinkProvider does not throw.
+        commandHandlers.set('vscode.executeLinkProvider', () => undefined);
+        const empty = await registeredLinkProvider.provideDocumentLinks(doc, { isCancellationRequested: false });
+        assert.deepEqual(empty, []);
+
+        // Cancellation arriving while executeLinkProvider is awaiting returns [].
+        const token = { isCancellationRequested: false };
+        commandHandlers.set('vscode.executeLinkProvider', async () => {
+            token.isCancellationRequested = true;
+            return [new MockDocumentLink(new MockRange(0, 6, 0, 19), MockUri.parse('https://example.com'))];
+        });
+        const cancelledMid = await registeredLinkProvider.provideDocumentLinks(doc, token);
+        assert.deepEqual(cancelledMid, []);
+    } finally {
+        disposable.dispose();
+    }
+});
+
+test('formula caches enforce renderer limit (4) and per-renderer count and char-budget LRU bounds', () => {
+    // Renderer map keeps at most 4 distinct definition sets in LRU order.
+    const r0 = findFormulaRenderer(['\\newcommand{\\fa}{a}']);
+    const r1 = findFormulaRenderer(['\\newcommand{\\fb}{b}']);
+    const r2 = findFormulaRenderer(['\\newcommand{\\fc}{c}']);
+    const r3 = findFormulaRenderer(['\\newcommand{\\fd}{d}']);
+    // Touch r0 so r1 becomes least recently used.
+    assert.equal(findFormulaRenderer(['\\newcommand{\\fa}{a}']), r0);
+    findFormulaRenderer(['\\newcommand{\\fe}{e}']);
+    assert.equal(findFormulaRenderer(['\\newcommand{\\fa}{a}']), r0);
+    assert.notEqual(findFormulaRenderer(['\\newcommand{\\fb}{b}']), r1);
+    assert.ok(r2 && r3);
+
+    // Per-renderer LRU enforces both entry count and SVG char budget.
+    const cache = createFormulaCache(3, 25);
+    const makeFormula = (size: number) => ({ image: 'x'.repeat(size), width: 1, height: 1, depth: 0 });
+    cache.set('a', makeFormula(10));
+    cache.set('b', makeFormula(10));
+    assert.equal(cache.size(), 2);
+    assert.equal(cache.chars(), 20);
+    // Touch 'a' so 'b' becomes LRU; adding 10 chars exceeds budget 25 and evicts 'b'.
+    assert.equal(cache.get('a').isHit, true);
+    cache.set('c', makeFormula(10));
+    assert.equal(cache.get('b').isHit, false);
+    assert.equal(cache.get('a').isHit, true);
+    assert.equal(cache.get('c').isHit, true);
+    assert.equal(cache.chars(), 20);
+
+    // Oversized entry exceeding maxChars is skipped without evicting existing cached entries.
+    cache.set('huge', makeFormula(30));
+    assert.equal(cache.get('huge').isHit, false);
+    assert.equal(cache.get('a').isHit, true);
+    assert.equal(cache.get('c').isHit, true);
+    assert.equal(cache.size(), 2);
+    assert.equal(cache.chars(), 20);
+
+    // Count cap (3) evicts LRU even when char budget has room.
+    const countCache = createFormulaCache(2, 1000);
+    countCache.set('k1', makeFormula(5));
+    countCache.set('k2', makeFormula(5));
+    assert.equal(countCache.get('k1').isHit, true);
+    countCache.set('k3', makeFormula(5));
+    assert.equal(countCache.get('k2').isHit, false);
+    assert.equal(countCache.get('k1').isHit, true);
+    assert.equal(countCache.get('k3').isHit, true);
+    assert.equal(countCache.size(), 2);
+    assert.equal(countCache.chars(), 10);
+});
+
+test('highlighter cache uses true LRU eviction with a 200-entry cap', async () => {
+    const theme = {
+        name: 'lru-dark',
+        type: 'dark' as const,
+        colors: { 'editor.foreground': '#abb2bf', 'editor.background': '#23272e' },
+        tokenColors: [{ scope: ['keyword', 'storage.type'], settings: { foreground: '#c678dd' } }],
+    };
+    let resolveLoaded: (() => void) | undefined;
+    const loaded = new Promise<void>((resolve) => {
+        resolveLoaded = resolve;
+    });
+    const errors: unknown[] = [];
+    const highlighter = await loadHighlighter(theme, () => resolveLoaded?.(), (error) => errors.push(error));
+    try {
+        assert.deepEqual(highlighter.highlight('int x0 = 0;', 'cpp'), []);
+        await loaded;
+
+        const first = highlighter.highlight('int x0 = 0;', 'cpp');
+        const second = highlighter.highlight('int x1 = 1;', 'cpp');
+        for (let i = 2; i < 200; i++) highlighter.highlight(`int x${i} = ${i};`, 'cpp');
+
+        // Touch x0 so it becomes MRU and x1 becomes LRU.
+        assert.equal(highlighter.highlight('int x0 = 0;', 'cpp'), first);
+        // Entry 201 evicts x1, keeping x0 in cache.
+        highlighter.highlight('int x200 = 200;', 'cpp');
+        assert.equal(highlighter.highlight('int x0 = 0;', 'cpp'), first);
+        assert.notEqual(highlighter.highlight('int x1 = 1;', 'cpp'), second);
+        assert.deepEqual(errors, []);
+    } finally {
+        highlighter.dispose();
+    }
+});

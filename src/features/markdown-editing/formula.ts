@@ -33,7 +33,7 @@ export function findFormulaRenderer(formulas: string[]): FormulaRenderer {
     // The one that was asked for last goes last, and the first one goes.
     renderers.delete(definitions);
     renderers.set(definitions, renderer);
-    if (renderers.size > 8) renderers.delete(renderers.keys().next().value!);
+    if (renderers.size > 4) renderers.delete(renderers.keys().next().value!);
     return renderer;
 }
 
@@ -44,17 +44,55 @@ function createFormulaRenderer(definitions: string, defining: string[]): Formula
         OutputJax: new SVG({ fontCache: 'local' }),
     });
     for (const tex of defining) renderFormula(page, tex, false);
-    const drawn = new Map<string, Formula | undefined>();
+    const cache = createFormulaCache(1_500, 6_000_000);
     return {
         definitions,
         render: (tex, isDisplayMath) => {
             const key = `${isDisplayMath}${tex}`;
-            if (!drawn.has(key)) {
-                if (drawn.size >= 10000) drawn.delete(drawn.keys().next().value!);
-                drawn.set(key, renderFormula(page, tex, isDisplayMath));
-            }
-            return drawn.get(key);
+            const hit = cache.get(key);
+            if (hit.isHit) return hit.value;
+            const formula = renderFormula(page, tex, isDisplayMath);
+            cache.set(key, formula);
+            return formula;
         },
+    };
+}
+
+export function createFormulaCache(maxCount: number, maxChars: number): {
+    get: (key: string) => { isHit: boolean; value: Formula | undefined };
+    set: (key: string, formula: Formula | undefined) => void;
+    size: () => number;
+    chars: () => number;
+} {
+    const drawn = new Map<string, Formula | undefined>();
+    let totalChars = 0;
+    const measureEntry = (formula: Formula | undefined) => formula?.image.length ?? 0;
+
+    return {
+        get: (key) => {
+            if (!drawn.has(key)) return { isHit: false, value: undefined };
+            const value = drawn.get(key);
+            drawn.delete(key);
+            drawn.set(key, value);
+            return { isHit: true, value };
+        },
+        set: (key, formula) => {
+            if (drawn.has(key)) {
+                totalChars -= measureEntry(drawn.get(key));
+                drawn.delete(key);
+            }
+            const chars = measureEntry(formula);
+            if (chars > maxChars || maxCount <= 0) return;
+            while (drawn.size > 0 && (drawn.size >= maxCount || totalChars + chars > maxChars)) {
+                const oldestKey = drawn.keys().next().value!;
+                totalChars -= measureEntry(drawn.get(oldestKey));
+                drawn.delete(oldestKey);
+            }
+            drawn.set(key, formula);
+            totalChars += chars;
+        },
+        size: () => drawn.size,
+        chars: () => totalChars,
     };
 }
 

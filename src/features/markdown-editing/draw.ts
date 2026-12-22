@@ -266,11 +266,14 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         const linesKey = JSON.stringify([source, inside, wordWrap, wordWrapColumn, metrics.tabSize, metrics.rightMargin, lineHeight]);
         const key = `${kind} ${span.from - start} ${span.to - start} ${linesKey}`;
         let css = writtenCss.get(key);
-        if (!css) {
+        if (css) {
+            writtenCss.delete(key);
+            writtenCss.set(key, css);
+        } else {
             const lines = linesNow.get(linesKey) ?? measureDrawnLines(source, inside, metrics);
             linesNow.set(linesKey, lines);
             css = write(lines, span.from - start, span.to - start);
-            if (writtenCss.size > 5000) writtenCss.clear();
+            if (writtenCss.size >= 1500) writtenCss.delete(writtenCss.keys().next().value!);
             writtenCss.set(key, css);
         }
         return css;
@@ -363,16 +366,20 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
 // The functions in the metrics live as long as the tables that are kept, so they are made here, away from the rest of a drawing.
 function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; wordWrap: string; wordWrapColumn: number } {
     const settings = vscode.workspace.getConfiguration('editor', document);
-    const lineSetting = settings.get<number>('lineHeight', 0);
+    const rawLineSetting = settings.get<unknown>('lineHeight', 0);
+    const lineSetting = typeof rawLineSetting === 'number' && Number.isFinite(rawLineSetting) && rawLineSetting >= 0 ? rawLineSetting : 0;
     // VS Code's own rules for the height of a line: 0 means automatic, a small number is a multiple of the font size instead of pixels, and the height is in whole pixels.
     const automatic = process.platform === 'darwin' ? 1.5 : 1.35;
-    const fontSize = settings.get<number>('fontSize', 12);
-    const lineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting);
-    const wordWrapColumn = settings.get<number>('wordWrapColumn', 80);
+    const fontSize = clampMetric(settings.get<unknown>('fontSize', 12), 12, 6, 128);
+    const rawLineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting);
+    const lineHeight = Math.min(256, Math.max(8, Number.isFinite(rawLineHeight) ? rawLineHeight : Math.round(automatic * fontSize)));
+    const wordWrapColumn = clampMetric(settings.get<unknown>('wordWrapColumn', 80), 80, 1, 10000, true);
     const wordWrap = settings.get<string>('wordWrap', 'on');
     const isWrapped = wordWrap !== 'off';
-    const scrollbarWidth = settings.get<number>('scrollbar.verticalScrollbarSize', 14);
+    const scrollbarWidth = clampMetric(settings.get<unknown>('scrollbar.verticalScrollbarSize', 14), 14, 0, 64, true);
     const hasMinimap = settings.get<boolean>('minimap.enabled', false);
+    const tabSize = clampMetric(settings.get<unknown>('tabSize', 4), 4, 1, 32, true);
+    const cursorWidth = clampMetric(settings.get<unknown>('cursorWidth', 0), 2, 1, 32, true);
     // Everything that scrolls is as wide as the text and the minimap together. Only VS Code's scroll bar at the bottom says how wide the text is, without the width of the other scroll bar. It stands in front of the text here, because the browser can only ask for the size of what comes before.
     const styleWindow = (name: string) => (hasMinimap
         ? `.editor-scrollable:has(${name}) > .scrollbar.horizontal:not(&) { position: relative !important; top: 100% !important; translate: 0 -100%; anchor-name: --text; }
@@ -382,7 +389,7 @@ function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; w
         fontFamily: settings.get<string>('fontFamily', 'monospace'),
         fontSize,
         lineHeight,
-        tabSize: settings.get<number>('tabSize', 4),
+        tabSize,
         // VS Code leaves two pixels free beside the scroll bar.
         rightMargin: scrollbarWidth + 2,
         findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
@@ -390,10 +397,17 @@ function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; w
         // What is in a line asks the line for the width. An older browser engine keeps the answer to every rule for as long as the element that it asked is there, so with the layer alone every key would take longer than the one before.
         styleContainer: (layer, name = '&') => `${isWrapped ? styleWindow(name) : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }${layer === '.view-lines' ? ` .view-lines:has(${name}) > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; }` : ''}`,
         // VS Code draws a cursor of no width as two pixels.
-        cursorWidth: settings.get<number>('cursorWidth', 0) || 2,
+        cursorWidth,
         cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
     };
     return { metrics, wordWrap, wordWrapColumn };
+}
+
+function clampMetric(value: unknown, fallback: number, min: number, max: number, floor = false): number {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+    const normalized = floor ? Math.floor(value) : value;
+    if (min > 0 ? normalized <= 0 : normalized < 0) return fallback;
+    return Math.min(max, Math.max(min, normalized));
 }
 
 function isTouching(a: Span, b: Span): boolean {
@@ -483,16 +497,25 @@ function writeByWidth(widest: number, rightMargin: number, write: (columns: numb
     }).filter(Boolean).join(' ');
 }
 
-function* locateTokens(text: string, { language, pieces }: CodeBlock, highlight: NonNullable<Renderers['highlight']>): Generator<CodeToken> {
+export function* locateTokens(text: string, { language, pieces }: CodeBlock, highlight: NonNullable<Renderers['highlight']>): Generator<CodeToken> {
+    if (pieces.length === 0) return;
     const code = pieces.map(({ from, to }) => text.slice(from, to)).join('');
     let index = 0;
     let pieceStart = 0;
     for (const token of highlight(code, language)) {
-        while (token.from >= pieceStart + pieces[index].to - pieces[index].from) {
-            pieceStart += pieces[index].to - pieces[index].from;
-            index++;
+        let from = token.from;
+        const to = token.to;
+        while (from < to) {
+            while (index < pieces.length && from >= pieceStart + pieces[index].to - pieces[index].from) {
+                pieceStart += pieces[index].to - pieces[index].from;
+                index++;
+            }
+            if (index >= pieces.length) return;
+            const pieceEnd = pieceStart + pieces[index].to - pieces[index].from;
+            const end = Math.min(to, pieceEnd);
+            const shift = pieces[index].from - pieceStart;
+            yield { ...token, from: from + shift, to: end + shift };
+            from = end;
         }
-        const shift = pieces[index].from - pieceStart;
-        yield { ...token, from: token.from + shift, to: token.to + shift };
     }
 }

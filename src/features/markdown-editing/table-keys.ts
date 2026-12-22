@@ -63,8 +63,12 @@ interface Target {
 }
 
 // A drawn table has no place for a cursor on a pipe or in the line of dashes, and a key that works on the source would break the rows apart. So in a table the cursor stays in the cells, and the keys move and edit by cell. The shortcuts in package.json are on while the cursor is in a drawn table.
-export function registerTableKeys(parseDocument: (document: vscode.TextDocument) => Markup[], isDrawing: () => boolean, redraw: () => void): TableKeys {
+export function registerTableKeys(parseDocument: (document: vscode.TextDocument) => Markup[], isDrawing: () => boolean, redraw: () => void, onError?: (error: unknown) => void): TableKeys {
     const contexts = new Map<string, boolean>();
+    let isDisposed = false;
+    const reportError = (error: unknown) => {
+        if (!isDisposed) onError?.(error);
+    };
     // What the editor is being brought to. The user types on while a change is on its way to the editor, and those letters land where the cursor still is. They are added to the target where they belong, so that keys and letters count in the order they were pressed.
     let target: Target | undefined;
     let arrival: Promise<void> | undefined;
@@ -204,7 +208,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         lastDelete = deleted && { text: target.text, active: target.selections[0].active, ...deleted };
         return (arrival ??= reachTarget(editor).finally(() => {
             [target, arrival, sent, placed] = [undefined, undefined, undefined, []];
-            refresh();
+            if (!isDisposed) refresh();
         }));
     };
 
@@ -244,17 +248,19 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             placed = [];
             if (target !== wanted) continue;
             revealCursor(editor);
-            if (isEdited) void revealInDrawing(editor);
+            if (isEdited) void revealInDrawing(editor).catch(reportError);
             return;
         }
     };
 
     // VS Code scrolls sideways to a cursor as soon as the text has changed, before the table is drawn with it. A letter that is typed in the meantime brings a call of its own. The place in front of it is far to the left until the table is drawn with it, so a call that comes too late would throw the view there.
     const revealInDrawing = async (editor: vscode.TextEditor) => {
+        if (isDisposed) return;
         const { document, selection } = editor;
         const { version } = document;
         redraw();
         await catchUp();
+        if (isDisposed) return;
         if (document.version === version && editor.selection.isEqual(selection)) revealPlace(editor, selection.active);
     };
 
@@ -287,7 +293,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const isPlain = !/[\\|]/.test(typed) && places.every(({ from, to }) => from === to && !/\|[^\n]*\n[\s>]*$/.test(text.slice(Math.max(0, from - 1000), from)));
         const tables = isPlain ? [] : findTargetTables(editor);
         // A bracket can come with its pair, and the cursor goes between them.
-        void aimAt(editor, text, tables, planText(text, places, tables, () => typed, /^[^\uD800-\uDFFF]{2}$/.test(typed) ? 1 : undefined));
+        void aimAt(editor, text, tables, planText(text, places, tables, () => typed, /^[^\uD800-\uDFFF]{2}$/.test(typed) ? 1 : undefined)).catch(reportError);
     };
 
     const moveCursor = async ({ to, select: isSelecting = false }: { to: Move; select?: boolean }) => {
@@ -462,22 +468,26 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const text = document.getText();
         if (selections.length > 1 || !selection.isEmpty || vscode.workspace.getConfiguration('editor', document).get('wordWrap') === 'off' || !findButtonAt(text, findDrawnTables(editor), anchor)) return false;
         const { version } = document;
-        const timer = setTimeout(async () => {
-            clicked = undefined;
-            const tables = findDrawnTables(editor);
-            const found = editor === vscode.window.activeTextEditor && document.version === version && !target ? findButtonAt(text, tables, anchor) : undefined;
-            if (!found) return refresh();
-            const { table, isForRow } = found;
-            const last = table.rows.length - 1;
-            const place = { table, row: last, column: 0, cell: table.rows[last].cells[0] };
-            const plan = isForRow ? planRow(text, [{ anchor, active: anchor, from: anchor, to: anchor, anchorPlace: place, activePlace: place, isSpanning: false }], () => ({ above: last, column: 0 })) : planColumn(text, table, editor.visibleRanges.some((range) => range.contains(document.positionAt(table.from))) ? table.rows[0].to : anchor);
-            // Undo puts the cursor where it is when the edit comes. That is where it was before the click, or at the start of the last row when that place is out of view.
-            const isBack = lastActives?.editor === editor && lastActives.version === version && editor.visibleRanges.some((range) => range.contains(document.positionAt(lastActives!.offsets[0])));
-            if (isBack) editor.selections = lastActives!.offsets.map((active, i) => new vscode.Selection(document.positionAt(lastActives!.anchors[i]), document.positionAt(active)));
-            else if (isForRow) editor.selection = new vscode.Selection(document.positionAt(place.cell.from), document.positionAt(place.cell.from));
-            await aimAt(editor, text, tables, plan);
-            made = { document, version: document.version, active: document.offsetAt(editor.selection.active) };
-            madeTime = dragTime = Date.now();
+        const timer = setTimeout(() => {
+            void (async () => {
+                clicked = undefined;
+                if (isDisposed) return;
+                const tables = findDrawnTables(editor);
+                const found = editor === vscode.window.activeTextEditor && document.version === version && !target ? findButtonAt(text, tables, anchor) : undefined;
+                if (!found) return refresh();
+                const { table, isForRow } = found;
+                const last = table.rows.length - 1;
+                const place = { table, row: last, column: 0, cell: table.rows[last].cells[0] };
+                const plan = isForRow ? planRow(text, [{ anchor, active: anchor, from: anchor, to: anchor, anchorPlace: place, activePlace: place, isSpanning: false }], () => ({ above: last, column: 0 })) : planColumn(text, table, editor.visibleRanges.some((range) => range.contains(document.positionAt(table.from))) ? table.rows[0].to : anchor);
+                // Undo puts the cursor where it is when the edit comes. That is where it was before the click, or at the start of the last row when that place is out of view.
+                const isBack = lastActives?.editor === editor && lastActives.version === version && editor.visibleRanges.some((range) => range.contains(document.positionAt(lastActives!.offsets[0])));
+                if (isBack) editor.selections = lastActives!.offsets.map((active, i) => new vscode.Selection(document.positionAt(lastActives!.anchors[i]), document.positionAt(active)));
+                else if (isForRow) editor.selection = new vscode.Selection(document.positionAt(place.cell.from), document.positionAt(place.cell.from));
+                await aimAt(editor, text, tables, plan);
+                if (isDisposed) return;
+                made = { document, version: document.version, active: document.offsetAt(editor.selection.active) };
+                madeTime = dragTime = Date.now();
+            })().catch(reportError);
         }, 100);
         clicked = { document, offset: anchor, timer };
         return true;
@@ -875,13 +885,16 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         await arrival;
         const editor = vscode.window.activeTextEditor;
         isGoingBack = true;
-        for (let step = 0; editor && step < 20; step++) {
-            const { selections } = editor;
-            await vscode.commands.executeCommand('cursorUndo');
-            if (editor.selections === selections || !snapSelections(editor)) break;
+        try {
+            for (let step = 0; editor && step < 20; step++) {
+                const { selections } = editor;
+                await vscode.commands.executeCommand('cursorUndo');
+                if (editor.selections === selections || !snapSelections(editor)) break;
+            }
+        } finally {
+            isGoingBack = false;
+            if (!isDisposed) refresh();
         }
-        isGoingBack = false;
-        refresh();
     };
 
     // Shows the table that the cursor is in as it is written, pipes and dashes included, until the cursor leaves it. That is the way to add or take away a column, or to change which way one is aligned.
@@ -1120,12 +1133,13 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         const isBeside = isLines && before.selections.every((selection) => selection.from < selection.to && changes.every(({ from, to }) => to <= selection.from || from >= selection.to));
         const shift = (offset: number) => changes.reduce((sum, { from, to, text: written }) => (to <= offset ? sum + written.length - (to - from) : sum), 0);
         const selections = isBeside ? before.selections.map(({ from, to }) => ({ anchor: from + shift(from), active: to + shift(from) })) : isDropped ? plan.selections.flatMap(({ active }, i) => (changes[i].text === '' ? [] : [{ anchor: active - fits[i].cursor, active }])) : plan.selections.slice(0, before.selections.length);
-        void aimAt(editor, text, tables, { edits: plan.edits, selections });
+        void aimAt(editor, text, tables, { edits: plan.edits, selections }).catch(reportError);
         // VS Code tells of a change before it tells where the cursor went.
         moveLandings(event);
     };
 
     const updateContext = () => {
+        if (isDisposed) return;
         const editor = vscode.window.activeTextEditor;
         const tables = editor ? findDrawnTables(editor) : [];
         const selections = editor && readSelections(editor, tables);
@@ -1148,9 +1162,13 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
 
     const refreshAfter = (delay: number) => {
         clearTimeout(settleTimer);
-        settleTimer = setTimeout(async () => {
-            await catchUp();
-            refresh();
+        settleTimer = setTimeout(() => {
+            void (async () => {
+                if (isDisposed) return;
+                await catchUp();
+                if (isDisposed) return;
+                refresh();
+            })().catch(reportError);
         }, delay);
     };
 
@@ -1161,7 +1179,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     };
 
     const refresh = (kind?: vscode.TextEditorSelectionChangeKind) => {
-        if (target || isGoingBack) return;
+        if (isDisposed || target || isGoingBack) return;
         const editor = vscode.window.activeTextEditor;
         const line = editor?.selection.active.line;
         // The line below the table belongs to it while the user types a new row there, but not the next one.
@@ -1179,7 +1197,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             if (kind === vscode.TextEditorSelectionChangeKind.Mouse && snapped.length === 1 && snapped[0].anchor === snapped[0].active) revealCursor(editor);
         }
         updateContext();
-        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) void revealInDrawing(editor);
+        if (editor && kind === vscode.TextEditorSelectionChangeKind.Keyboard && contexts.get('inMarkdownTable')) void revealInDrawing(editor).catch(reportError);
         tableCount = editor?.document.languageId === 'markdown' ? listTables(parseDocument(editor.document)).length : 0;
         if (goals && editor?.selections.map(({ active }) => editor.document.offsetAt(active)).join() !== goals.actives.join()) goals = undefined;
         const { active } = editor?.selection ?? {};
@@ -1192,19 +1210,23 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const commands = { move: moveCursor, goToCell, addCursor, addRow, insertTable, changeRows, insert: insertText, delete: deleteText, copy, cut, paste, undoCursor, editAsSource };
     const listeners = [
         ...Object.entries(commands).map(([name, run]) => vscode.commands.registerCommand(`ideCustomizations.markdownTable.${name}`, run)),
-        vscode.window.onDidChangeTextEditorSelection(async ({ textEditor, kind }) => {
-            if (textEditor !== vscode.window.activeTextEditor) return;
-            const count = ++selectionCount;
-            if (kind === vscode.TextEditorSelectionChangeKind.Keyboard) made = undefined;
-            if (kind === vscode.TextEditorSelectionChangeKind.Mouse && !target && followButtonClick(textEditor)) return;
-            // A snippet puts the cursor behind it and then into its first gap. An answer to the first move would undo the second.
-            if (kind === undefined) await catchUp();
-            if (count === selectionCount) refresh(kind);
+        vscode.window.onDidChangeTextEditorSelection(({ textEditor, kind }) => {
+            void (async () => {
+                if (isDisposed || textEditor !== vscode.window.activeTextEditor) return;
+                const count = ++selectionCount;
+                if (kind === vscode.TextEditorSelectionChangeKind.Keyboard) made = undefined;
+                if (kind === vscode.TextEditorSelectionChangeKind.Mouse && !target && followButtonClick(textEditor)) return;
+                // A snippet puts the cursor behind it and then into its first gap. An answer to the first move would undo the second.
+                if (kind === undefined) await catchUp();
+                if (isDisposed) return;
+                if (count === selectionCount) refresh(kind);
+            })().catch(reportError);
         }),
         vscode.window.onDidChangeActiveTextEditor(() => startOver()),
         // The language of a file that is open can change.
         vscode.workspace.onDidOpenTextDocument(({ languageId }) => languageId === 'markdown' && startOver()),
         vscode.workspace.onDidChangeTextDocument((event) => {
+            if (isDisposed) return;
             const { document, contentChanges, reason } = event;
             if (document.languageId !== 'markdown') return;
             if (reason === vscode.TextDocumentChangeReason.Redo) redone = { document, version: document.version };
@@ -1222,16 +1244,25 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             const editor = vscode.window.activeTextEditor;
             if (document !== editor?.document) return;
             // Undo and Redo move the cursor after the change, and then it can go to a cell from there. The second answer comes after both.
-            if (reason !== undefined) void catchUp().then(catchUp).then(() => (!target && contexts.get('inMarkdownTable') ? revealInDrawing(editor) : undefined));
+            if (reason !== undefined) {
+                void Promise.resolve(catchUp()).then(() => (isDisposed ? undefined : catchUp())).then(() => {
+                    if (!isDisposed && !target && contexts.get('inMarkdownTable')) return revealInDrawing(editor);
+                    return undefined;
+                }).catch(reportError);
+            }
             // The cursor follows an edit in a moment of its own. An edit that moves no cursor can still change what is next to it, or take away the line above a table that the cursor was in.
-            pendingContext ??= setImmediate(async () => {
+            pendingContext ??= setImmediate(() => {
                 pendingContext = undefined;
-                if (!target) updateContext();
-                // VS Code does not tell of cursors that stay where they are.
-                const isRedone = () => redone?.document === document && redone.version === document.version;
-                if (!isRedone()) return;
-                await catchUp();
-                if (isRedone()) refresh();
+                void (async () => {
+                    if (isDisposed) return;
+                    if (!target) updateContext();
+                    // VS Code does not tell of cursors that stay where they are.
+                    const isRedone = () => redone?.document === document && redone.version === document.version;
+                    if (!isRedone()) return;
+                    await catchUp();
+                    if (isDisposed) return;
+                    if (isRedone()) refresh();
+                })().catch(reportError);
             });
             if (contentChanges.some(({ range, text }) => !range.isSingleLine || text.includes('\n'))) refreshAfter(50);
         }),
@@ -1241,11 +1272,33 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         findSourceTables,
         refresh: startOver,
         dispose: () => {
+            isDisposed = true;
             vscode.Disposable.from(...listeners).dispose();
             clearTimeout(settleTimer);
+            settleTimer = undefined;
             clearTimeout(clicked?.timer);
             clearImmediate(pendingContext);
+            pendingContext = undefined;
+            target = undefined;
+            arrival = undefined;
+            sent = undefined;
+            placed = [];
+            landings = [];
+            reached = undefined;
+            lastActives = undefined;
+            goals = undefined;
+            pressed = undefined;
+            drag = undefined;
+            clicked = undefined;
+            made = undefined;
+            lastDelete = undefined;
+            settled = undefined;
+            unsure = undefined;
+            halves = undefined;
+            copied = undefined;
+            redone = undefined;
             for (const name of contexts.keys()) void vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, false);
+            contexts.clear();
         },
     };
 }

@@ -30,7 +30,8 @@ interface Word {
 
 // How many columns a text at the start of a line takes.
 export function countColumns(text: string, tabSize: number): number {
-    return [...text].reduce((columns, char) => columns + (char === '\t' ? tabSize - (columns % tabSize) : 1), 0);
+    const step = Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
+    return [...text].reduce((columns, char) => columns + (char === '\t' ? step - (columns % step) : 1), 0);
 }
 
 // What was counted for the last lines of source. Most of them are the same in the next drawing.
@@ -38,12 +39,16 @@ const sourceCounts = new Map<string, number[]>();
 
 // How many lines VS Code breaks a line of source into, for each wrap column from 1 up. An extension cannot ask, so this follows createLineBreaks in VS Code's monospaceLineBreaksComputer.ts.
 export function countSourceLines(line: string, maxColumn: number, tabSize: number): number[] {
-    const key = `${maxColumn} ${tabSize} ${line}`;
+    const step = Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
+    const key = `${maxColumn} ${step} ${line}`;
     let counts = sourceCounts.get(key);
-    if (!counts) {
-        const breakSource = createSourceBreaker(line, tabSize);
+    if (counts) {
+        sourceCounts.delete(key);
+        sourceCounts.set(key, counts);
+    } else {
+        const breakSource = createSourceBreaker(line, step);
         counts = Array.from({ length: maxColumn }, (_value, i) => breakSource(i + 1).length);
-        if (sourceCounts.size > 5000) sourceCounts.clear();
+        if (sourceCounts.size >= 1000) sourceCounts.delete(sourceCounts.keys().next().value!);
         sourceCounts.set(key, counts);
     }
     return counts;
@@ -95,6 +100,7 @@ export function findLineStarts(line: string, wrapColumn: number, tabSize: number
 
 // The width of each character of a line of source in columns, and whether VS Code may break the line in front of it.
 function readSourceCharacters(line: string, tabSize: number): { char: string; width: number; canBreak: boolean }[] {
+    const step = Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
     const breakAfter = ' \t})]?|/&.,;¢°′″‰℃、。｡､￠，．：；？！％・･ゝゞヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻ｧｨｩｪｫｬｭｮｯｰ”〉》」』】〕）］｝｣';
     const breakBefore = '([{‘“〈《「『【〔（［｛｢£¥＄￡￥+＋';
     let previous: string | undefined;
@@ -106,7 +112,7 @@ function readSourceCharacters(line: string, tabSize: number): { char: string; wi
             || (previous === 'ideograph' && kind !== 'after') || (kind === 'ideograph' && previous !== 'before'));
         previous = kind;
         // VS Code counts wide characters by their real width, which is one em in a font whose letters are 0.6 em wide. It counts an emoji as two columns, and one of the first Unicode plane as one.
-        const width = char === '\t' ? tabSize - (total % tabSize) : char.length > 1 ? 2 : /[\u2e80-\ud7af\uf900-\ufaff\uff01-\uff5e]/.test(char) ? 1 / 0.602 : 1;
+        const width = char === '\t' ? step - (total % step) : char.length > 1 ? 2 : /[\u2e80-\ud7af\uf900-\ufaff\uff01-\uff5e]/.test(char) ? 1 / 0.602 : 1;
         total += width;
         return { char, width, canBreak };
     });
