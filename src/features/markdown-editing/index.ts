@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { learnClassNames, selectPart } from './class-names.ts';
 import { drawMarkup, type Drawing, type Renderers, type TokenStyle } from './draw.ts';
 import type { CodeHighlighter } from './highlighter.ts';
+import { createImageZones } from './image-zones.ts';
 import { createImageLocator } from './images.ts';
 import { registerLinkText } from './links.ts';
 import { collectMarkup, type Markup, type MarkupKind, type Span } from './markup.ts';
@@ -239,6 +240,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                     reportError(error);
                 }
             }
+            try {
+                imageZones.sync(vscode.window.visibleTextEditors, parseDocument, imageLocator.locate);
+            } catch (error) {
+                reportError(error);
+            }
             // Each keystroke in a formula or a table makes new images and new rules with types of their own. The old ones go after the new ones are there, so that no row is without its rule in between.
             const used = new Set(vscode.window.visibleTextEditors.flatMap((editor) => [...(drawn.get(editor)?.keys.keys() ?? []), ...(drawn.get(editor)?.rules ?? [])]));
             for (const types of [sizedTypes, backgroundTypes, rowTypes, changingRuleTypes]) {
@@ -282,8 +288,14 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         }
         scheduleDraw();
     };
-    const renderers: Renderers = { locateImage: createImageLocator(scheduleDraw) };
+    const imageLocator = createImageLocator(() => {
+        imageZones.invalidate();
+        scheduleDraw();
+    });
+    const imageZones = createImageZones(reportError);
+    const renderers: Renderers = { locateImage: imageLocator.locate, hasImageZones: imageZones.isActiveForDocument };
     const tableKeys = registerTableKeys(parseDocument, () => Boolean(renderers.renderTable), scheduleDraw, reportError);
+    const lastVisibleSpan = new WeakMap<vscode.TextEditor, number>();
 
     // VS Code can break a line inside a long hidden address, and takes a click to the right of that line as a click at the break. The cursor goes in front of the address then, which is where the text that shows ends.
     const leaveHidden = (editor: vscode.TextEditor) => {
@@ -298,6 +310,13 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     };
 
     const redrawAfterScroll = ({ textEditor, visibleRanges }: vscode.TextEditorVisibleRangesChangeEvent) => {
+        if (!typingTimer && textEditor.document.languageId === 'markdown' && visibleRanges.length > 0) {
+            const span = visibleRanges.reduce((sum, { start, end }) => sum + (end.line - start.line), 0);
+            const previousSpan = lastVisibleSpan.get(textEditor);
+            lastVisibleSpan.set(textEditor, span);
+            // Trigger ViewZone height re-sync only when the visible line span changes (window/split resize or wrap reflow), avoiding IPC churn on plain scrolling.
+            if (previousSpan !== undefined && previousSpan !== span) imageZones.scheduleRelayout(textEditor);
+        }
         const state = drawn.get(textEditor);
         if (!state || visibleRanges.length === 0) return;
         const isNearEdge = (lines: Span, margin: number) => (lines.from > 0 && visibleRanges[0].start.line - lines.from < margin / 2)
@@ -370,11 +389,32 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         }),
         registerLinkText(parseDocument),
         tableKeys,
-        vscode.window.onDidChangeVisibleTextEditors(start),
+        vscode.window.onDidChangeVisibleTextEditors(() => {
+            imageZones.invalidate();
+            start();
+            imageZones.scheduleRelayout();
+        }),
         vscode.workspace.onDidOpenTextDocument(start),
-        vscode.window.onDidChangeActiveTextEditor(() => {
+        vscode.workspace.onDidCloseTextDocument(() => {
+            imageZones.invalidate();
+            scheduleDraw();
+        }),
+        vscode.window.onDidChangeActiveTextEditor((editor) => {
             isMouseSelection = false;
             scheduleDraw();
+            if (editor?.document.languageId === 'markdown') imageZones.scheduleRelayout(editor);
+        }),
+        vscode.window.onDidChangeTextEditorOptions(({ textEditor }) => {
+            if (textEditor.document.languageId !== 'markdown') return;
+            imageZones.invalidate();
+            scheduleDraw();
+            imageZones.scheduleRelayout(textEditor);
+        }),
+        vscode.window.onDidChangeWindowState(({ focused }) => {
+            if (!focused) return;
+            imageZones.invalidate();
+            scheduleDraw();
+            imageZones.scheduleRelayout();
         }),
         vscode.window.onDidChangeTextEditorSelection(({ textEditor, kind }) => {
             scheduleDraw();
@@ -410,10 +450,15 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             scheduleDraw();
         }),
         vscode.workspace.onDidChangeConfiguration((event) => {
-            if (!event.affectsConfiguration('editor')) return;
+            const isEditor = event.affectsConfiguration('editor');
+            const isMarkdown = event.affectsConfiguration('ideCustomizations.markdownEditing');
+            const isComments = event.affectsConfiguration('comments');
+            if (!isEditor && !isMarkdown && !isComments) return;
             // The types of the rows of a table know the height of a line.
-            forgetTypes(rowTypes);
+            if (isEditor) forgetTypes(rowTypes);
+            imageZones.invalidate();
             scheduleDraw();
+            imageZones.scheduleRelayout();
         }),
     ];
     return new vscode.Disposable(() => {
@@ -425,6 +470,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         clearTimeout(typingTimer);
         typingTimer = undefined;
         vscode.Disposable.from(
+            imageLocator,
+            imageZones,
             ...listeners,
             ...markupTypes.values(),
             ...sizedTypes.values(),

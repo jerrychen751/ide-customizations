@@ -43,6 +43,11 @@
         "command": "ideCustomizations.markdownTable.editAsSource",
         "title": "Edit Table as Raw Markdown",
         "category": "IDE Customizations"
+      },
+      {
+        "command": "ideCustomizations.markdownImage.focus",
+        "title": "Edit Markdown Image",
+        "icon": "$(edit)"
       }
     ],
     "menus": {
@@ -54,6 +59,17 @@
         {
           "command": "ideCustomizations.markdownTable.editAsSource",
           "when": "editorLangId == markdown && config.ideCustomizations.markdownEditing.enabled"
+        },
+        {
+          "command": "ideCustomizations.markdownImage.focus",
+          "when": "false"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "ideCustomizations.markdownImage.focus",
+          "when": "commentController == ide-customizations-markdown-images",
+          "group": "navigation"
         }
       ],
       "editor/context": [
@@ -636,6 +652,18 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Show Markdown as it reads while you edit it. The symbols behind the formatting appear only in the part the cursor is in."
+        },
+        "ideCustomizations.markdownEditing.imageMaxHeight": {
+          "type": "number",
+          "default": 600,
+          "minimum": 0,
+          "markdownDescription": "Maximum height in pixels for an inline Markdown image on its own line. Set to `0` for unlimited height fitted to the editor width."
+        },
+        "ideCustomizations.markdownEditing.imageMaxWidth": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "Maximum width in pixels for an inline Markdown image on its own line. Set to `0` to fit the available editor width without upscaling past the natural size."
         }
       }
     }

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { Formula, FormulaRenderer } from './formula.ts';
 import type { CodeToken } from './highlighter.ts';
+import { computeHoverWidth, readImageSettings } from './image-zones.ts';
 import type { LocatedImage } from './images.ts';
 import { type CodeBlock, type HeadingKind, listTables, type Markup, type MarkupKind, type Span, type Table } from './markup.ts';
 import { HEADING_SIZES, injectCss, MUTED, writeWidthLimit } from './styles.ts';
@@ -48,6 +49,7 @@ export interface Renderers {
     renderTable?: TableRenderer;
     // Finds nothing until it is known that the image is there.
     locateImage?: (document: vscode.TextDocument, address: string) => LocatedImage | undefined;
+    hasImageZones?: (document: vscode.TextDocument) => boolean;
 }
 
 // The TeX fonts have smaller letters than the fonts people use for code.
@@ -58,7 +60,7 @@ const MAX_COLUMNS = 500;
 const writtenCss = new Map<string, string[]>();
 
 // The lines are the ones to draw. Click targets are many, so only the tables on the lines near the ones in view get them. The symbols show around the settled selections, which lag behind the selections while the mouse moves the cursor. The tables to show as source are the ones that the user asked to see as they are written. While the user types, some of the last drawing stays, and the lines in view are drawn anew.
-export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage }: Renderers, sourceTables: Table[], folds: Span[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
+export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage, hasImageZones: checkImageZones }: Renderers, sourceTables: Table[], folds: Span[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
     const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, buttons: { columns: [], rows: [] }, lineRules: [] };
     const toSpan = ({ from, to }: Span) => ({ from: document.offsetAt(new vscode.Position(from, 0)), to: document.offsetAt(document.lineAt(to).range.end) });
     const window = toSpan(lines);
@@ -71,6 +73,8 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     const formulas = findFormulaRenderer?.(markups.flatMap(({ tex }) => tex ?? []));
     const text = document.getText();
     const { metrics, wordWrap, wordWrapColumn } = readMetrics(document);
+    const imageSettings = readImageSettings(document);
+    const hasImageZones = checkImageZones?.(document) ?? false;
     const { fontSize } = metrics;
     // In em.
     const lineHeight = metrics.lineHeight / fontSize;
@@ -84,13 +88,15 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     // How often each picture was drawn over whole lines so far.
     const copies = new Map<string, number>();
     // Draws something over whole lines, centered on them, and over the blank lines around them where there are any. VS Code draws only the lines in view, so several lines can each draw it, and of those in view the first one in this list does. The anchor is a place and not a character, because VS Code draws no background whose end it cannot measure, and the second character of a hidden line is such an end.
-    const drawOverLines = ({ start, end }: vscode.Range, left: number, style: string, isInText: boolean, place: (middle: number, room: number) => string) => {
+    const drawOverLines = ({ start, end }: vscode.Range, left: number, style: string, isInText: boolean, place: (middle: number, room: number) => string, extraSpace?: { above: number; below: number }) => {
         // The blank line below something that is folded can still be in view.
         if (folds.some(({ from, to }) => from <= start.line && end.line <= to)) return;
-        const free = measureFree(start.line, end.line, document);
+        const free = extraSpace ? 0 : measureFree(start.line, end.line, document);
+        const freeAbove = extraSpace ? extraSpace.above : free;
+        const freeBelow = extraSpace ? extraSpace.below : free;
         const counts = Array.from({ length: end.line - start.line + 1 }, (_line, i) => countSourceLines(document.lineAt(start.line + i).text, MAX_COLUMNS, metrics.tabSize));
         const widest = Math.max(...counts.map((line) => line.indexOf(1) + 1 || MAX_COLUMNS));
-        const [middle, first, last] = [Math.floor((start.line + end.line) / 2), start.line - (free > 0 ? 1 : 0), end.line + (free > 0 ? 1 : 0)];
+        const [middle, first, last] = [Math.floor((start.line + end.line) / 2), start.line - Math.ceil(freeAbove), end.line + Math.ceil(freeBelow)];
         const anchors = [middle, first, last];
         for (let line = first + 8; line < last; line += 8) anchors.push(line);
         const copy = copies.get(style) ?? 0;
@@ -100,9 +106,13 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             // The line of a picture in the text only says that the picture is in view.
             const css = `--copy: ${copy}; left: ${left}ch !important; width: 100cqw !important; ${metrics.styleContainer('.view-overlays')} ${style} ${isInText && line === middle ? 'display: none;' : writeByWidth(widest, metrics.rightMargin, (columns) => {
                 const rows = counts.map((line) => line[metrics.findWrapColumn(columns) - 1] ?? 1);
-                const above = line < start.line ? -1 : rows.slice(0, line - start.line).reduce((sum, count) => sum + count, 0);
+                const above = line < start.line
+                    ? line - start.line
+                    : line <= end.line
+                        ? rows.slice(0, line - start.line).reduce((sum, count) => sum + count, 0)
+                        : rows.reduce((sum, count) => sum + count, 0) + (line - end.line - 1);
                 const total = isInText ? 1 : rows.reduce((sum, count) => sum + count, 0);
-                return place((total / 2 - above) * lineHeight, (total + 2 * free) * lineHeight);
+                return place((total / 2 - above) * lineHeight, (total + freeAbove + freeBelow) * lineHeight);
             })}`;
             drawing.backgrounds.set(css, { range: new vscode.Range(line, 0, line, 0), preferred: [...preferred] });
             preferred.push(css);
@@ -158,21 +168,34 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             }
         } else if (kind === 'imageBlock' || kind === 'image') {
             const image = markup.address ? locateImage?.(document, markup.address) : undefined;
-            const hoverMessage = image && new vscode.MarkdownString(`![](${image.uri}|width=600)`);
-            if (kind === 'image' || image) addTo(drawing.markup, kind, { range, hoverMessage });
-            if (kind === 'image') addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
-            if (kind === 'image' || !image) continue;
+            if (kind === 'image') {
+                const hoverMessage = image && new vscode.MarkdownString(`![](${image.uri}|width=${computeHoverWidth(image.size, imageSettings)})`);
+                addTo(drawing.markup, kind, { range, hoverMessage });
+                addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
+                continue;
+            }
+            if (!image) continue;
+            if (hasImageZones) {
+                // Full-size image renders in the CommentThread ViewZone below this line; hide raw source while cursor is away.
+                hidden.push(markup);
+                continue;
+            }
+            // Fallback when CommentZoneWidgets are disabled: borrow asymmetric blank lines above and below, plus hover preview.
+            const hoverMessage = new vscode.MarkdownString(`![](${image.uri}|width=${computeHoverWidth(image.size, imageSettings)})`);
+            addTo(drawing.markup, kind, { range, hoverMessage });
             const { width = Infinity, height: ownHeight = Infinity } = image.size ?? {};
-            const measureHeight = (room: number) => Math.min(room - 0.5, ownHeight / fontSize);
-            const height = measureHeight((1 + 2 * measureFree(range.start.line, range.end.line, document)) * lineHeight);
-            const top = (lineHeight - height) / 2;
+            const maxFallbackHeight = imageSettings.imageMaxHeight > 0 ? imageSettings.imageMaxHeight / fontSize : Infinity;
+            const { above, below } = measureBlankSpace(range.start.line, document);
+            const measureHeight = (room: number) => Math.min(room - 0.5, ownHeight / fontSize, maxFallbackHeight);
+            const height = measureHeight((1 + above + below) * lineHeight);
+            const top = ((1 + below - above) / 2) * lineHeight - height / 2;
             const background = `background: url("${image.cssAddress}") left center / contain no-repeat;`;
             // The margins let the picture reach over the blank lines around it without pushing its own line down.
-            const css = `display: inline-block; vertical-align: top; width: ${height * Math.min(6, image.size ? width / ownHeight : 6)}em; height: ${height}em; margin: ${top}em 0; ${background}`;
+            const css = `display: inline-block; vertical-align: top; width: ${height * Math.min(6, image.size ? width / ownHeight : 6)}em; height: ${height}em; margin: ${top}em 0 ${lineHeight - height - top}em; ${background}`;
             hidden.push(markup);
             addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(css) } } });
             const left = countColumns(document.lineAt(range.start.line).text.slice(0, range.start.character), metrics.tabSize);
-            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;`);
+            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle + ((below - above) / 2) * lineHeight - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;`, { above, below });
         } else if (kind === 'tableRow') {
             const table = markup.table!;
             if (sourceTables.includes(table)) continue;
@@ -445,6 +468,26 @@ function measureFree(first: number, last: number, document: vscode.TextDocument)
         return /^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?(?:!\[|\$\$)|\$\$$/.test(neighbor) ? 0.5 : /^[\s>]*(?:```|~~~)/.test(neighbor) ? 0.75 : 1;
     });
     return Math.min(above, below);
+}
+
+// Counts consecutive blank lines above and below an image line (up to 6 each) for fallback rendering when inline CommentZoneWidgets are disabled.
+export function measureBlankSpace(line: number, document: { lineCount: number; lineAt: (line: number) => { text: string } }): { above: number; below: number } {
+    const readLine = (number: number) => (number >= 0 && number < document.lineCount ? document.lineAt(number).text.trim() : undefined);
+    const isQuoted = readLine(line)!.startsWith('>');
+    const blankPattern = isQuoted ? /^[\s>]*$/ : /^$/;
+    const maxBorrow = 6;
+    const countSide = (step: -1 | 1): number => {
+        let count = 0;
+        // Scan up to 2 * maxBorrow blank lines so two adjacent images sharing up to 12 blank lines still split the space without overlapping.
+        while (count < maxBorrow * 2 && blankPattern.test(readLine(line + step * (count + 1)) ?? 'none')) count++;
+        if (count === 0) return 0;
+        const beyond = readLine(line + step * (count + 1)) ?? '';
+        if (/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?!\[/.test(beyond)) return Math.min(maxBorrow, count / 2);
+        if (/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?\$\$|\$\$$/.test(beyond)) return Math.min(maxBorrow, count === 1 ? 0.5 : count - 1);
+        if (/^[\s>]*(?:```|~~~)/.test(beyond)) return Math.min(maxBorrow, count - 0.25);
+        return Math.min(maxBorrow, count);
+    };
+    return { above: countSide(-1), below: countSide(1) };
 }
 
 // Some lines as they are drawn. All places are counted from the start of the lines.

@@ -79,3 +79,12 @@ export function createMarkupTypes(): Map<string, vscode.TextEditorDecorationType
         vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, ...style }),
     ]));
 }
+
+// Hides the ZoneWidget arrow on image lines without touching other lines.
+export function createImageLineType(): vscode.TextEditorDecorationType {
+    return vscode.window.createTextEditorDecorationType({
+        rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
+        isWholeLine: true,
+        backgroundColor: 'transparent; .view-overlays > div:has(> &) > [class*="arrow-decoration-"] { display: none !important; }',
+    });
+}
