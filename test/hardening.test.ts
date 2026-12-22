@@ -241,6 +241,7 @@ const { readActiveTheme } = await import('../src/features/markdown-editing/theme
 const { registerLinkText } = await import('../src/features/markdown-editing/links.ts');
 const { createFormulaCache, findFormulaRenderer } = await import('../src/features/markdown-editing/formula.ts');
 const { loadHighlighter } = await import('../src/features/markdown-editing/highlighter.ts');
+const { setLru, touchLru } = await import('../src/features/markdown-editing/lru.ts');
 
 function resetMockState() {
     configStore.clear();
@@ -623,4 +624,22 @@ test('highlighter cache uses true LRU eviction with a 200-entry cap', async () =
     } finally {
         highlighter.dispose();
     }
+});
+
+test('lru touchLru and setLru enforce recency order, eviction cap, and non-positive cap', () => {
+    const map = new Map<string, number>();
+    assert.equal(touchLru(map, 'missing'), undefined);
+    setLru(map, 'a', 1, 2);
+    setLru(map, 'b', 2, 2);
+    assert.equal(touchLru(map, 'a'), 1);
+    setLru(map, 'c', 3, 2);
+    assert.deepEqual([...map.entries()], [['a', 1], ['c', 3]]);
+    // Updating existing key moves it to MRU without evicting the other entry.
+    setLru(map, 'a', 10, 2);
+    assert.deepEqual([...map.entries()], [['c', 3], ['a', 10]]);
+    // Non-positive maxEntries deletes existing key and inserts nothing.
+    setLru(map, 'c', 99, 0);
+    assert.deepEqual([...map.entries()], [['a', 10]]);
+    setLru(map, 'd', 4, -1);
+    assert.deepEqual([...map.entries()], [['a', 10]]);
 });
