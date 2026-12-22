@@ -242,6 +242,7 @@ const { registerLinkText } = await import('../src/features/markdown-editing/link
 const { createFormulaCache, findFormulaRenderer } = await import('../src/features/markdown-editing/formula.ts');
 const { loadHighlighter } = await import('../src/features/markdown-editing/highlighter.ts');
 const { setLru, touchLru } = await import('../src/features/markdown-editing/lru.ts');
+const { collectMarkup, findLineStart, listTables } = await import('../src/features/markdown-editing/markup.ts');
 
 function resetMockState() {
     configStore.clear();
@@ -642,4 +643,17 @@ test('lru touchLru and setLru enforce recency order, eviction cap, and non-posit
     assert.deepEqual([...map.entries()], [['a', 10]]);
     setLru(map, 'd', 4, -1);
     assert.deepEqual([...map.entries()], [['a', 10]]);
+});
+
+test('markup findLineStart handles offset 0 on newline-prefixed text and listTables caches in O(1)', () => {
+    assert.equal(findLineStart('\nhello\nworld', 0), 0);
+    assert.equal(findLineStart('\nhello\nworld', 1), 1);
+    assert.equal(findLineStart('\nhello\nworld', 6), 1);
+    assert.equal(findLineStart('\nhello\nworld', 7), 7);
+
+    const markups = collectMarkup('| a | b |\n| - | - |\n| 1 | 2 |\n');
+    const first = listTables(markups);
+    const second = listTables(markups);
+    assert.equal(first.length, 1);
+    assert.equal(first, second);
 });

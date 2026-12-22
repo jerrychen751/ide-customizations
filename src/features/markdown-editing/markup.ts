@@ -6,6 +6,16 @@ export interface Span {
     to: number;
 }
 
+export interface Selection {
+    anchor: number;
+    active: number;
+}
+
+// Matches optional quote/list/task markers in front of a line's content.
+export const ITEM_PREFIX = /^[\s>]*(?:(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?)?/;
+
+const tablesByMarkup = new WeakMap<Markup[], Table[]>();
+
 export type HeadingKind = 'heading1' | 'heading2' | 'heading3' | 'heading4' | 'heading5' | 'heading6';
 
 export type MarkupKind =
@@ -86,10 +96,10 @@ export function collectMarkup(source: string): Markup[] {
     // The parser finds no table when anything follows the last pipe of the row of dashes, even a space or the first half of a Windows line ending. Moving the space in front of that pipe keeps every position the same.
     const text = source.replaceAll('\r\n', ' \n').replace(/^([ \t>]*[:|-][ \t:|-]*)\|([ \t]+)$/gm, '$1$2|');
     const found: Markup[] = [];
+    const tables: Table[] = [];
     let table: { inside: Markup[] } | undefined;
     let quoteEnd = 0;
     let quoteLine: Markup | undefined;
-    let heading: { level: number; to: number } | undefined;
 
     const add = (kind: MarkupKind, { from, to }: Span, extra?: Partial<Markup>) => {
         if (from > to) return;
@@ -124,7 +134,6 @@ export function collectMarkup(source: string): Markup[] {
             const node = ref.node;
             if (name.startsWith('ATXHeading') || name.startsWith('SetextHeading')) {
                 const level = Number(name.at(-1));
-                heading = { level, to };
                 const isUnderlined = name.startsWith('Setext');
                 // One or two dashes below a paragraph already make it a heading, but the user who types them may be starting a list.
                 const underline = isUnderlined ? node.getChild('HeaderMark') : null;
@@ -189,13 +198,15 @@ export function collectMarkup(source: string): Markup[] {
                     if (from < quoteEnd) return;
                     quoteEnd = to;
                     return addQuoteText(node);
-                case 'QuoteMark':
-                    add('quoteBar', node, { source: findLine(text, from) });
-                    if (!table && quoteLine?.to !== findLine(text, from).to) {
-                        quoteLine = { kind: 'quoteLine', from, to: findLine(text, from).to };
+                case 'QuoteMark': {
+                    const line = findLine(text, from);
+                    add('quoteBar', node, { source: line });
+                    if (!table && quoteLine?.to !== line.to) {
+                        quoteLine = { kind: 'quoteLine', from, to: line.to };
                         found.push(quoteLine);
                     }
                     return;
+                }
                 case 'HorizontalRule':
                     add(from < quoteEnd ? 'quotedRule' : 'rule', node, { source: node });
                     return hide(node, node);
@@ -208,6 +219,7 @@ export function collectMarkup(source: string): Markup[] {
             addTable(node, inside);
         },
     });
+    tablesByMarkup.set(found, tables);
     return found;
 
     function addTable(node: SyntaxNode, inside: Markup[]): void {
@@ -223,6 +235,7 @@ export function collectMarkup(source: string): Markup[] {
         });
         if (rows.every(({ cells }) => cells.length === 0)) return;
         const whole: Table = { from: node.from, to: rows.at(-1)!.to, alignments, isInQuote: node.from < quoteEnd, rows };
+        tables.push(whole);
         for (const row of rows) add('tableRow', row, { table: whole });
     }
 
@@ -233,6 +246,8 @@ export function collectMarkup(source: string): Markup[] {
     }
 
     function readCells(row: SyntaxNode, inside: Markup[]): TableCell[] {
+        const rowEnd = findRowEnd(row.to);
+        const rowInside = inside.filter((markup) => markup.from >= row.from && markup.to <= rowEnd);
         const cells: TableCell[] = [];
         let open = row.from;
         let content: Span | undefined;
@@ -240,7 +255,7 @@ export function collectMarkup(source: string): Markup[] {
         const addCell = (close: number) => {
             const start = text[open] === ' ' && open < close ? open + 1 : open;
             const { from, to } = content ?? { from: start, to: start };
-            cells.push({ from, to, inside: inside.filter((markup) => markup.from >= from && markup.to <= to), room: { from: Math.min(start, from), to: Math.max(start, close) } });
+            cells.push({ from, to, inside: rowInside.filter((markup) => markup.from >= from && markup.to <= to), room: { from: Math.min(start, from), to: Math.max(start, close) } });
         };
         for (let child = row.firstChild; child; child = child.nextSibling) {
             if (child.name === 'TableCell') content = child;
@@ -265,7 +280,7 @@ export function collectMarkup(source: string): Markup[] {
         if (node.name === 'Image') {
             const line = findLine(text, node.from);
             // An image with a line to itself is drawn there. In the middle of a sentence there is no room for it.
-            if (address && text.slice(line.from, line.to).replace(/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?)?/, '').trimEnd() === text.slice(node.from, node.to)) return add('imageBlock', node, { source: node, address });
+            if (address && text.slice(line.from, line.to).replace(ITEM_PREFIX, '').trimEnd() === text.slice(node.from, node.to)) return add('imageBlock', node, { source: node, address });
             add('image', node, { source: node, address });
         }
         // An image without a description is only its icon, and a link without a label would leave nothing to see or click.
@@ -283,8 +298,7 @@ export function collectMarkup(source: string): Markup[] {
         const [open, close] = node.getChildren('CodeMark');
         // A block that is still being typed keeps its opening fence in view until the closing one exists.
         if (!close) return add('codeBlock', node, { code });
-        const firstLineEnd = findLine(text, node.from).to;
-        const lineStart = findLine(text, node.from).from;
+        const { from: lineStart, to: firstLineEnd } = findLine(text, node.from);
         const isBelowBlank = lineStart > 0 && text.slice(findLine(text, lineStart - 1).from, lineStart).trim() === '';
         add(isBelowBlank ? 'codeBlockRaisedTop' : 'codeBlockTop', { from: node.from, to: firstLineEnd });
         add('codeBlock', { from: firstLineEnd + 1, to: findLine(text, close.from).from - 1 }, { code });
@@ -336,7 +350,21 @@ export function collectMarkup(source: string): Markup[] {
 
 // The tables of a file, each one time. Every row of a table has a markup of its own.
 export function listTables(markups: Markup[]): Table[] {
-    return [...new Set(markups.flatMap(({ table }) => (table ? [table] : [])))];
+    return tablesByMarkup.get(markups) ?? [...new Set(markups.flatMap(({ table }) => (table ? [table] : [])))];
+}
+
+export function isTouching(a: Span, b: Span): boolean {
+    return a.from <= b.to && a.to >= b.from;
+}
+
+// A cursor next to one of several symbols that touch, such as the stars of ***both***, is next to all of them.
+export function growToSymbols({ from, to }: Span, markups: Markup[]): Span {
+    const symbol = markups.find((markup) => markup.kind === 'hidden' && isTouching(markup, { from, to }) && (markup.from < from || markup.to > to));
+    return symbol ? growToSymbols({ from: Math.min(from, symbol.from), to: Math.max(to, symbol.to) }, markups) : { from, to };
+}
+
+export function findLineStart(text: string, offset: number): number {
+    return offset <= 0 ? 0 : text.lastIndexOf('\n', offset - 1) + 1;
 }
 
 // Upper case and lower case, and how many spaces there are, make no difference in the name of an address.
@@ -351,5 +379,5 @@ function skipSpace(text: string, pos: number): number {
 
 function findLine(text: string, pos: number): Span {
     const end = text.indexOf('\n', pos);
-    return { from: text.lastIndexOf('\n', pos - 1) + 1, to: end === -1 ? text.length : end };
+    return { from: findLineStart(text, pos), to: end === -1 ? text.length : end };
 }
