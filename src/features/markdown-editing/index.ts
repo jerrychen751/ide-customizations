@@ -326,6 +326,14 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     start();
 
     const listeners = [
+        // Built-in markdown-basics auto-closes < with >, which gets in the way of inequalities, arrows, and CUDA <<< launches.
+        vscode.languages.setLanguageConfiguration('markdown', {
+            autoClosingPairs: [
+                { open: '{', close: '}' },
+                { open: '[', close: ']' },
+                { open: '(', close: ')' },
+            ],
+        }),
         registerLinkText(parseDocument),
         tableKeys,
         vscode.window.onDidChangeVisibleTextEditors(start),
