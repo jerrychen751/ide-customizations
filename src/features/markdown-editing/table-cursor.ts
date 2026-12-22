@@ -1,5 +1,5 @@
-import { collectMarkup, listTables, type Span, type Table, type TableCell } from './markup.ts';
-import { measureCharacter } from './table-layout.ts';
+import { collectMarkup, findLineStart, listTables, type Selection, type Span, type Table, type TableCell } from './markup.ts';
+import { graphemeSegmenter, measureCharacter } from './table-layout.ts';
 
 export interface CellPlace {
     table: Table;
@@ -49,7 +49,7 @@ export function stepInText(text: string, span: Span, offset: number, isForward: 
 function listStops(text: string, { from, to }: Span): number[] {
     const stretch = text.slice(from, to);
     const symbols = [...stretch.matchAll(/\\\||<br\s*\/?>/gi)].map(({ index, 0: symbol }) => ({ from: index, to: index + symbol.length }));
-    return [...[...new Intl.Segmenter().segment(stretch)].map(({ index }) => index), stretch.length]
+    return [...[...graphemeSegmenter.segment(stretch)].map(({ index }) => index), stretch.length]
         .filter((stop) => !symbols.some((symbol) => symbol.from < stop && stop < symbol.to))
         .map((stop) => from + stop);
 }
@@ -92,22 +92,23 @@ export function readGoal(text: string, { table, column, cell }: CellPlace, offse
     return { column, distance: width - measureLead(table, column, stops.at(-1)!.width) };
 }
 
-// What a cursor wants that comes into a table from outside, this many columns of the screen from the left edge of the table.
+// What a cursor wants that comes into a table from outside, this many columns of the screen from the start of the line.
 export function findColumnGoal(text: string, table: Table, x: number): RowGoal {
+    const tableX = x - readPrefix(table.rows[0].lines[0]).length;
     const columns = measureColumns(text, table);
-    const found = columns.findIndex(({ left, width }) => x <= left + width);
+    const found = columns.findIndex(({ left, width }) => tableX <= left + width);
     const column = found < 0 ? columns.length - 1 : found;
     const { left, width } = columns[column];
-    return { column, distance: x - left - measureLead(table, column, width) };
+    return { column, distance: tableX - left - measureLead(table, column, width) };
 }
 
-// How many columns of the screen a goal is from the left edge of the table, when every column is as wide as its longest text.
+// How many columns of the screen a goal is from the start of the line, when every column is as wide as its longest text.
 export function measureGoal(text: string, table: Table, { column, distance }: RowGoal): number {
     const columns = measureColumns(text, table);
     // A goal from a wider table is past the last column.
     const last = Math.min(column, columns.length - 1);
     const { left, width } = columns[last];
-    return left + measureLead(table, last, width) + distance;
+    return readPrefix(table.rows[0].lines[0]).length + left + measureLead(table, last, width) + distance;
 }
 
 // Where the text of each column starts, and how wide the column is. The line in front of a column and the space next to its text take about two columns of the screen.
@@ -196,10 +197,15 @@ export function guardPipe(text: string, edit: Edit): Edit {
     const slashes = /^\\*(?=\|)/.exec(text.slice(to, to + 100))?.[0];
     if (slashes === undefined) return edit;
     const isEscaped = (before: string) => /\\*$/.exec(before)![0].length % 2 === 1;
-    const start = text.lastIndexOf('\n', from - 1) + 1;
+    const start = findLineStart(text, from);
     const wasEscaped = isEscaped(text.slice(start, to + slashes.length));
     if (isEscaped(`${text.slice(start, from)}${written}${slashes}`) === wasEscaped) return edit;
     return wasEscaped ? { from, to, text: `${written}\\` } : { from, to: to + slashes.length, text: `${written}${slashes} ` };
+}
+
+// Replaces a span inside one cell while preserving outer-pipe-less cells and guarding any pipe that follows.
+export function replaceCellSpan(text: string, row: Table['rows'][number], span: Span, written: string): Edit {
+    return guardPipe(text, { ...span, text: written || keepCell(text, row, span).text });
 }
 
 // The parts of the file that a selection covers, without what holds together a table that it covers only a part of: the pipes, the space next to each pipe when the selection reaches past the cell, and the line breaks above and below the table. Each part comes with what has to stay in place of it.
@@ -221,7 +227,7 @@ export function coverText(text: string, tables: Table[], { from, to }: Span): (E
         isIndented = readPrefix(table.rows.at(-1)!.lines[0]) !== '';
     }
     // The rest of a line stays in the quote or in the list that the table is in.
-    const lineStart = text.lastIndexOf('\n', to - 1) + 1;
+    const lineStart = findLineStart(text, to);
     const prefix = start > from && lineStart >= start ? readPrefix(text.slice(lineStart, to)) : '';
     if (start < to) parts.push({ from: start, to, text: isIndented ? prefix : '', cursor: 0 });
     return parts;
@@ -238,7 +244,7 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
         return { start, line: line.trimEnd(), end: start + line.length };
     };
     const lineEnd = findLineEnd(text);
-    const readLineAbove = (source: string, start: number) => source.slice(source.lastIndexOf('\n', start - 2) + 1, start).trimEnd();
+    const readLineAbove = (source: string, start: number) => (start <= 0 ? '' : source.slice(findLineStart(source, start - 1), start).trimEnd());
     // A whole table that goes in right above a text, or in front of it, would take it in as a row.
     const added = edits.filter(({ text: written }) => written.split('\n').some((line, i, lines) => i > 0 && isDashes(line) && lines[i - 1].includes('|'))).flatMap((edit) => {
         const end = move(edit.from) + edit.text.length;
@@ -279,6 +285,17 @@ export function separateTables(text: string, tables: Table[], edits: Edit[]): (E
     }).concat(added).filter(({ from }, i, all) => all.findIndex((other) => other.from === from) === i);
 }
 
+// Applies edits, separates any tables that would merge with surrounding text, and shifts selections past inserted gaps.
+export function commitTableEdits(text: string, tables: Table[], edits: Edit[], selections: Selection[]): { text: string; selections: Selection[]; hasSeparated: boolean } {
+    const added = edits.length > 0 ? separateTables(text, tables, edits) : [];
+    const move = (offset: number) => added.reduce((sum, { from, text: { length }, isAboveCursor }) => (from < offset || (from === offset && isAboveCursor) ? sum + length : sum), offset);
+    return {
+        text: applyEdits(applyEdits(text, edits), added),
+        selections: selections.map(({ anchor, active }) => ({ anchor: move(anchor), active: move(active) })),
+        hasSeparated: added.length > 0,
+    };
+}
+
 export function applyEdits(text: string, edits: Edit[]): string {
     // Texts put in at the same place stay in the order of the edits, as VS Code does it.
     return [...edits].reverse().sort((a, b) => b.from - a.from || b.to - a.to).reduce((result, { from, to, text: added }) => `${result.slice(0, from)}${added}${result.slice(to)}`, text);
@@ -300,7 +317,7 @@ export function findHeldTable(text: string, tables: Table[], offset: number, isF
     const rest = /^\r?\n/.exec(text.slice(end, end + 2));
     if (!rest) return undefined;
     const start = end + rest[0].length;
-    const above = text.slice(text.lastIndexOf('\n', end - 1) + 1, end).trim();
+    const above = text.slice(findLineStart(text, end), end).trim();
     const [below, next = ''] = text.slice(start).split('\n', 2).map((line) => line.trim());
     return tables.find((table) => {
         const edges = findEdges(text, table);
@@ -317,7 +334,7 @@ function isRow(line: string): boolean {
 
 // The start of the first line of a table and the end of its last line.
 export function findEdges(text: string, { from, to }: Table): { top: number; bottom: number } {
-    return { top: text.lastIndexOf('\n', from - 1) + 1, bottom: to };
+    return { top: findLineStart(text, from), bottom: to };
 }
 
 // Where the space next to the pipe behind a cell starts, or the end of the cell when there is none. Only a space that the user types at the end of the text puts a cursor behind it.

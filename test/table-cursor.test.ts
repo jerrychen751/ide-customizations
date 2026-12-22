@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { collectMarkup, listTables } from '../src/features/markdown-editing/markup.ts';
-import { applyEdits, coverText, findButtons, findCell, findColumnGoal, findGoal, findHeldTable, findPadding, fitEdit, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readSheet, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from '../src/features/markdown-editing/table-cursor.ts';
+import { applyEdits, commitTableEdits, coverText, findButtons, findCell, findColumnGoal, findGoal, findHeldTable, findPadding, fitEdit, guardPipe, isDashes, isWholeLines, keepCell, measureGoal, readGoal, readSheet, replaceCellSpan, separateTables, snapCursor, splitRow, stepCursor, stepInText, stepRow, writeCellText, writeEmptyRow } from '../src/features/markdown-editing/table-cursor.ts';
 
 const text = '| a1 | bb1    |\n|----|--------|\n| a2 | **b2** |\n|  | b3 |';
 const table = collectMarkup(text).find(({ kind }) => kind === 'tableRow')!.table!;
@@ -265,4 +265,62 @@ test('tells blocks of cells and whole lines from other text', () => {
     const isWhole = (marked: string, written = '') => isWholeLines(marked.replace(/[«»]/g, ''), { from: marked.indexOf('«'), to: marked.indexOf('»') - 1, text: written });
     assert.deepEqual([isWhole('a\n«b\n»c'), isWhole('a«\nb»\nc'), isWhole('a\n«»b', 'c\n'), isWhole('a«»\r\nb', '\r\nc'), isWhole('a\n«b»', 'c')], [true, true, true, true, true]);
     assert.deepEqual([isWhole('a\n«»\nb', 'c'), isWhole('a\nb«\n»c'), isWhole('a«b\n»c'), isWhole('a«»b', '\n')], [false, false, false, false]);
+});
+
+test('replaceCellSpan guards trailing border pipes when clearing backslashes', () => {
+    const source = '| a | b |\n|---|---|\n| x\\\\| y |';
+    const [parsed] = listTables(collectMarkup(source));
+    const row = parsed.rows[1];
+    const span = { from: row.cells[0].to - 1, to: row.cells[0].to };
+    const updated = applyEdits(source, [replaceCellSpan(source, row, span, '')]);
+    assert.equal(updated, '| a | b |\n|---|---|\n| x\\ | y |');
+    assert.equal(listTables(collectMarkup(updated))[0].rows[1].cells.length, 2);
+});
+
+test('handles leading newline safely in guardPipe, findHeldTable, and separateTables', () => {
+    // guardPipe at offset 0 on leading-newline text must scan from 0, not index 1.
+    assert.deepEqual(guardPipe('\n| a |', { from: 0, to: 1, text: '\\' }), { from: 0, to: 1, text: '\\ ' });
+    // findHeldTable on a leading-newline table must treat the line above as blank.
+    const leadingTable = '\n| a | b |\n|---|---|\n| c | d |';
+    const tables = listTables(collectMarkup(leadingTable));
+    assert.equal(findHeldTable(leadingTable, tables, 0, true), undefined);
+    // separateTables / readLineAbove must not misread start <= 1 when text starts with a newline.
+    const added = separateTables(leadingTable, tables, [{ from: 0, to: 0, text: 'x' }]);
+    assert.equal(applyEdits(applyEdits(leadingTable, [{ from: 0, to: 0, text: 'x' }]), added), 'x\n| a | b |\n|---|---|\n| c | d |');
+    const pipeAbove = separateTables(leadingTable, tables, [{ from: 0, to: 0, text: 'x | y' }]);
+    assert.equal(applyEdits(applyEdits(leadingTable, [{ from: 0, to: 0, text: 'x | y' }]), pipeAbove), 'x | y\n\n| a | b |\n|---|---|\n| c | d |');
+    // Replacing line 0 + newline with a bare pipe leaves start === 1 with source[0] === '|' and must still separate the table.
+    const topPipe = 'a\n| c | d |\n| - | - |\n';
+    const topPipeTables = listTables(collectMarkup(topPipe));
+    const topPipeEdit = [{ from: 0, to: 2, text: '|' }];
+    const topPipeResult = applyEdits(applyEdits(topPipe, topPipeEdit), separateTables(topPipe, topPipeTables, topPipeEdit));
+    assert.equal(topPipeResult, '|\n\n| c | d |\n| - | - |\n');
+    assert.equal(listTables(collectMarkup(topPipeResult)).length, 1);
+});
+
+test('commitTableEdits separates tables and shifts selections past inserted gaps', () => {
+    const source = '| a | b |\n|---|---|\n| c | d |\n';
+    const tables = listTables(collectMarkup(source));
+    const atEnd = source.length;
+    const separated = commitTableEdits(source, tables, [{ from: atEnd, to: atEnd, text: 'Next' }], [{ anchor: atEnd + 4, active: atEnd + 4 }]);
+    assert.equal(separated.hasSeparated, true);
+    assert.equal(separated.text, '| a | b |\n|---|---|\n| c | d |\n\nNext');
+    assert.deepEqual(separated.selections, [{ anchor: atEnd + 5, active: atEnd + 5 }]);
+
+    const inCell = source.indexOf('c');
+    const plain = commitTableEdits(source, tables, [{ from: inCell, to: inCell + 1, text: 'C' }], [{ anchor: inCell + 1, active: inCell + 1 }]);
+    assert.equal(plain.hasSeparated, false);
+    assert.equal(plain.text, '| a | b |\n|---|---|\n| C | d |\n');
+    assert.deepEqual(plain.selections, [{ anchor: inCell + 1, active: inCell + 1 }]);
+});
+
+test('measureGoal and findColumnGoal include the line prefix of a quoted table', () => {
+    const quoted = '> | Guide | Price |\n> |---|---|\n> | alpha | 42 |';
+    const [parsed] = listTables(collectMarkup(quoted));
+    const offset = quoted.indexOf('Price') + 2;
+    const goal = readGoal(quoted, findCell([parsed], offset)!, offset);
+    const x = measureGoal(quoted, parsed, goal);
+    // Prefix '> ' (2) + left of col 0 (1) + 'Guide' (5) + gap (2) + 2 = 12.
+    assert.equal(x, 12);
+    assert.equal(findGoal(quoted, parsed, 0, findColumnGoal(quoted, parsed, x)), offset);
 });
