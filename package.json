@@ -644,7 +644,7 @@
     "check": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
     "build": "npm run check && npm test && node esbuild.mjs",
-    "package": "npm run build && vsce package --no-dependencies --out ide-customizations.vsix",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --out ide-customizations.vsix",
     "install:ides": "npm run package && node install.mjs"
   },
   "devDependencies": {
