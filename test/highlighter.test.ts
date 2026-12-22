@@ -311,3 +311,122 @@ test('returns empty tokens for unknown or prototype property names and ignores c
     assert.deepEqual(errors, []);
     assert.equal(loads, 0);
 });
+
+test('strips zero-padded textbook line numbers in cuda and cpp blocks and maps code tokens to exact original offsets', async () => {
+    const code = [
+        ' 01  __global__ void foo_kernel(float* a, float* b, unsigned int M, unsigned int N) {',
+        ' 02      unsigned int row = blockIdx.y*blockDim.y + threadIdx.y;',
+        ' 03      unsigned int col = blockIdx.x*blockDim.x + threadIdx.x;',
+        ' 04      if(row < M && col < N) {',
+        ' 05          b[row*N + col] = a[row*N + col]/2.1f + 4.8f;',
+        ' 06      }',
+        ' 07  }',
+        ' 08  void foo(float* a_d, float* b_d) {',
+        ' 09      unsigned int M = 150;',
+        ' 10      unsigned int N = 300;',
+        ' 11      dim3 bd(16, 32);',
+        ' 12      dim3 gd((N - 1)/16 + 1, (M - 1)/32 + 1);',
+        ' 13      foo_kernel <<< gd, bd >>>(a_d, b_d, M, N);',
+        ' 14  }',
+    ].join('\n');
+
+    for (const language of ['cuda', 'cpp'] as const) {
+        const tokens = await highlightAfterLoad(code, language);
+        // Tokens must be strictly ordered so locateTokens can advance monotonically across pieces.
+        for (let i = 1; i < tokens.length; i++) {
+            assert.ok(tokens[i - 1].to <= tokens[i].from, `tokens overlap or out of order at ${i} in ${language}`);
+        }
+
+        const lines = code.split('\n');
+        let lineStart = 0;
+        for (let i = 0; i < lines.length; i++) {
+            const label = String(i + 1).padStart(2, '0');
+            const from = lineStart + 1;
+            const to = from + 2;
+            const numToken = tokens.find((token) => token.from === from && token.to === to);
+            assert.deepEqual(numToken, { from, to, color: '#abb2bf', isItalic: false, isBold: false }, `line ${label} in ${language}`);
+            lineStart += lines[i].length + 1;
+        }
+
+        // Verify code tokens align at exact original offsets in the unstripped string.
+        assert.equal(findColor(code, tokens, 'void', code.indexOf('void foo_kernel')), '#c678dd');
+        assert.equal(findColor(code, tokens, 'foo_kernel', code.indexOf('void foo_kernel')), '#61afef');
+        assert.equal(findColor(code, tokens, 'bd', code.indexOf('dim3 bd')), '#61afef');
+        assert.equal(findColor(code, tokens, 'gd', code.indexOf('dim3 gd')), '#61afef');
+        assert.equal(findColor(code, tokens, '150'), '#d19a66');
+        assert.equal(findColor(code, tokens, '300'), '#d19a66');
+        if (language === 'cuda') {
+            assert.equal(findColor(code, tokens, '__global__'), '#c678dd');
+            assert.equal(findColor(code, tokens, 'blockIdx'), '#e5c07b');
+            assert.equal(findColor(code, tokens, 'blockDim'), '#e5c07b');
+            assert.equal(findColor(code, tokens, 'threadIdx'), '#e5c07b');
+            assert.equal(findColor(code, tokens, 'dim3', code.indexOf('dim3 bd')), '#e5c07b');
+            assert.equal(findColor(code, tokens, 'foo_kernel', code.indexOf('foo_kernel <<<')), '#61afef');
+            assert.equal(findColor(code, tokens, '<<<', code.indexOf('foo_kernel <<<')), '#ff79c6');
+            assert.equal(findColor(code, tokens, '>>>', code.indexOf('foo_kernel <<<')), '#ff79c6');
+        }
+    }
+});
+
+test('handles right-aligned line numbers, numbered blank lines, CRLF endings, and Python indentation', async () => {
+    // Right-aligned 9 -> 10 with numbered blank line and CRLF endings.
+    const crlfCpp = [
+        ' 9  void f() {',
+        '10',
+        '11      return;',
+        '12  }',
+    ].join('\r\n');
+    const cppTokens = await highlightAfterLoad(crlfCpp, 'cpp');
+    for (const [needle, expectedFrom] of [['9', 1], ['10', crlfCpp.indexOf('10')], ['11', crlfCpp.indexOf('11')], ['12', crlfCpp.indexOf('12')]] as const) {
+        assert.deepEqual(
+            cppTokens.find((token) => token.from === expectedFrom && token.to === expectedFrom + needle.length),
+            { from: expectedFrom, to: expectedFrom + needle.length, color: '#abb2bf', isItalic: false, isBold: false },
+        );
+    }
+    assert.equal(findColor(crlfCpp, cppTokens, 'void'), '#c678dd');
+    assert.equal(findColor(crlfCpp, cppTokens, 'return'), '#c678dd');
+
+    // Blank numbered line with trailing spaces in LF code.
+    const blankNumbered = '01  void f() {\n02  \n03      return;\n04  }';
+    const blankTokens = await highlightAfterLoad(blankNumbered, 'cpp');
+    const at02 = blankNumbered.indexOf('02');
+    assert.deepEqual(
+        blankTokens.find((token) => token.from === at02 && token.to === at02 + 2),
+        { from: at02, to: at02 + 2, color: '#abb2bf', isItalic: false, isBold: false },
+    );
+    assert.equal(findColor(blankNumbered, blankTokens, 'return'), '#c678dd');
+
+    // Python relative indentation preserved after stripping minSeparator.
+    const pyCode = '01  def f():\n02      if True:\n03          return 1';
+    const pyTokens = await highlightAfterLoad(pyCode, 'python');
+    for (const label of ['01', '02', '03']) {
+        const at = pyCode.indexOf(label);
+        assert.deepEqual(pyTokens.find((token) => token.from === at && token.to === at + 2), { from: at, to: at + 2, color: '#abb2bf', isItalic: false, isBold: false });
+    }
+    assert.equal(findColor(pyCode, pyTokens, 'def'), '#c678dd');
+    assert.equal(findColor(pyCode, pyTokens, 'f', pyCode.indexOf('f():')), '#61afef');
+    assert.equal(findColor(pyCode, pyTokens, 'if'), '#c678dd');
+    assert.equal(findColor(pyCode, pyTokens, 'return'), '#c678dd');
+    assert.equal(findColor(pyCode, pyTokens, '1', pyCode.indexOf('return')), '#d19a66');
+});
+
+test('does not strip line numbers for non-matching sequences, numeric data, colons, markdown, or diff', async () => {
+    const cases: { name: string; language: string; code: string; digitAt: number; expectedColor: string | undefined }[] = [
+        { name: 'single numbered line', language: 'cpp', code: '01  int x = 1;', digitAt: 1, expectedColor: '#d19a66' },
+        { name: 'non-consecutive numbers', language: 'cpp', code: '1  int a = 0;\n3  int b = 0;', digitAt: 0, expectedColor: '#d19a66' },
+        { name: 'pure number list', language: 'cpp', code: '1\n2\n3', digitAt: 0, expectedColor: '#d19a66' },
+        { name: 'numeric matrix', language: 'cpp', code: '1 2 3\n2 4 6\n3 6 9', digitAt: 0, expectedColor: '#d19a66' },
+        { name: 'colon syntax', language: 'yaml', code: '1: value\n2: value', digitAt: 0, expectedColor: '#d19a66' },
+    ];
+    for (const { name, language, code, digitAt, expectedColor } of cases) {
+        const tokens = await highlightAfterLoad(code, language);
+        const tok = tokens.find((token) => token.from <= digitAt && digitAt < token.to);
+        assert.equal(tok?.color.toLowerCase(), expectedColor, name);
+    }
+
+    // Markdown and diff skip line-number stripping (never emit plain-foreground prefix overrides).
+    const mdTokens = await highlightAfterLoad('01  # Heading\n02  body', 'markdown');
+    assert.equal(mdTokens.some((token) => token.from === 0 && token.to === 2 && token.color === '#abb2bf'), false);
+    const diffTokens = await highlightAfterLoad('01  +added\n02  -removed', 'diff');
+    assert.equal(diffTokens.some((token) => token.from === 0 && token.to === 2 && token.color === '#abb2bf'), false);
+});
