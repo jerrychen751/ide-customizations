@@ -1,4 +1,5 @@
 import { type BundledLanguage, bundledLanguagesInfo, type BundledTheme, createHighlighter, type LanguageRegistration, type ThemeRegistration } from 'shiki';
+import { setLru, touchLru } from './lru.ts';
 import type { ColorTheme } from './theme.ts';
 
 export interface CodeToken {
@@ -27,6 +28,15 @@ const CUDA_GRAMMAR: LanguageRegistration = {
     repository: {},
 };
 
+function buildCudaWordRule(words: string, scope: string) {
+    return {
+        match: `\\s*(?<!\\.)(?<!->)\\b(${words})\\b`,
+        captures: {
+            '1': { name: scope },
+        },
+    };
+}
+
 // Shiki's C++ rules match leading whitespace (\s*+), so injected rules also consume leading whitespace in an unscoped prefix to tie at the same offset and win via L:.
 const CUDA_INJECTION: LanguageRegistration = {
     name: 'cuda-injection',
@@ -34,12 +44,7 @@ const CUDA_INJECTION: LanguageRegistration = {
     injectTo: ['source.cuda-cpp'],
     injectionSelector: 'L:source.cuda-cpp -comment -string',
     patterns: [
-        {
-            match: '\\s*(?<!\\.)(?<!->)\\b(__global__|__device__|__host__|__shared__|__constant__|__managed__|__grid_constant__|__restrict__|__forceinline__|__noinline__|__launch_bounds__)\\b',
-            captures: {
-                '1': { name: 'storage.modifier.cuda' },
-            },
-        },
+        buildCudaWordRule('__global__|__device__|__host__|__shared__|__constant__|__managed__|__grid_constant__|__restrict__|__forceinline__|__noinline__|__launch_bounds__', 'storage.modifier.cuda'),
         {
             // Match plain, namespaced, and templated kernel names before <<< while leaving template arguments for source.cpp to color.
             match: '\\s*(?<!\\.)(?<!->)((?:::)?(?:[A-Za-z_][A-Za-z0-9_]*::)*)([A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:<(?:[^<>;{}()]++|\\([^()]*+\\)|<(?:[^<>;{}]++|<[^<>;{}]*+>)*+>)*+>\\s*)?<<<)',
@@ -64,24 +69,9 @@ const CUDA_INJECTION: LanguageRegistration = {
             },
             patterns: [{ include: 'source.cpp' }],
         },
-        {
-            match: '\\s*(?<!\\.)(?<!->)\\b(threadIdx|blockIdx|blockDim|gridDim|warpSize)\\b',
-            captures: {
-                '1': { name: 'variable.language.cuda' },
-            },
-        },
-        {
-            match: '\\s*(?<!\\.)(?<!->)\\b(dim3|cudaError_t|cudaStream_t|cudaEvent_t|cudaDeviceProp|cudaMemcpyKind|half|half2|__half|__half2|__nv_bfloat16|__nv_bfloat162|(?:u?char|u?short|u?int|u?long|u?longlong|float|double)[1-4])\\b',
-            captures: {
-                '1': { name: 'entity.name.type.cuda' },
-            },
-        },
-        {
-            match: '\\s*(?<!\\.)(?<!->)\\b(__syncthreads(?:_count|_and|_or)?|__syncwarp|__threadfence(?:_block|_system)?|__shfl_(?:up_|down_|xor_)?sync|__ballot_sync|__any_sync|__all_sync|__activemask|atomic(?:Add|Sub|Exch|Min|Max|Inc|Dec|CAS|And|Or|Xor))\\b',
-            captures: {
-                '1': { name: 'support.function.cuda' },
-            },
-        },
+        buildCudaWordRule('threadIdx|blockIdx|blockDim|gridDim|warpSize', 'variable.language.cuda'),
+        buildCudaWordRule('dim3|cudaError_t|cudaStream_t|cudaEvent_t|cudaDeviceProp|cudaMemcpyKind|half|half2|__half|__half2|__nv_bfloat16|__nv_bfloat162|(?:u?char|u?short|u?int|u?long|u?longlong|float|double)[1-4]', 'entity.name.type.cuda'),
+        buildCudaWordRule('__syncthreads(?:_count|_and|_or)?|__syncwarp|__threadfence(?:_block|_system)?|__shfl_(?:up_|down_|xor_)?sync|__ballot_sync|__any_sync|__all_sync|__activemask|atomic(?:Add|Sub|Exch|Min|Max|Inc|Dec|CAS|And|Or|Xor)', 'support.function.cuda'),
     ],
     repository: {},
 };
@@ -143,7 +133,12 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
 
     const highlight = (code: string, name: string): CodeToken[] => {
         if (isDisposed) return [];
-        const language = resolveLanguage(name);
+        const normalized = name.trim().toLowerCase();
+        const language: SupportedLanguage | undefined = normalized === 'cuda'
+            ? 'cuda'
+            : Object.hasOwn(EXTRA_NAMES, normalized)
+                ? EXTRA_NAMES[normalized]
+                : BUNDLED_ALIASES.get(normalized);
         if (!language) return [];
         if (!loaded.has(language)) {
             if (!requested.has(language)) {
@@ -158,12 +153,8 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
         }
 
         const key = `${language}\n${code}`;
-        let tokens = cache.get(key);
-        if (tokens) {
-            cache.delete(key);
-            cache.set(key, tokens);
-            return tokens;
-        }
+        const cached = touchLru(cache, key);
+        if (cached) return cached;
         const stripped = stripLineNumberPrefixes(code, language);
         const source = stripped?.code ?? code;
         const tokenLines = shiki.codeToTokensBase(source, { lang: language as BundledLanguage, theme: theme.name as BundledTheme });
@@ -190,10 +181,8 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
             }
             codeTokens.sort((a, b) => a.from - b.from);
         }
-        tokens = codeTokens;
-        if (cache.size >= 200) cache.delete(cache.keys().next().value!);
-        cache.set(key, tokens);
-        return tokens;
+        setLru(cache, key, codeTokens, 200);
+        return codeTokens;
     };
 
     return {
@@ -210,13 +199,6 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
             shiki.dispose();
         },
     };
-}
-
-function resolveLanguage(name: string): SupportedLanguage | undefined {
-    const normalized = name.trim().toLowerCase();
-    if (normalized === 'cuda') return 'cuda';
-    if (Object.hasOwn(EXTRA_NAMES, normalized)) return EXTRA_NAMES[normalized];
-    return BUNDLED_ALIASES.get(normalized);
 }
 
 interface StrippedLineNumbers {
