@@ -141,6 +141,12 @@ const vscodeMock = {
     Uri: MockUri,
     Disposable: MockDisposable,
     DocumentLink: MockDocumentLink,
+    ThemeColor: class {
+        id: string;
+        constructor(id: string) {
+            this.id = id;
+        }
+    },
     ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
     LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
     env: {
@@ -243,6 +249,8 @@ const { createFormulaCache, findFormulaRenderer } = await import('../src/feature
 const { loadHighlighter } = await import('../src/features/markdown-editing/highlighter.ts');
 const { setLru, touchLru } = await import('../src/features/markdown-editing/lru.ts');
 const { collectMarkup, findLineStart, listTables } = await import('../src/features/markdown-editing/markup.ts');
+const { clampFloat, clampInt } = await import('../src/features/markdown-editing/styles.ts');
+const { locateTokens } = await import('../src/features/markdown-editing/draw.ts');
 
 function resetMockState() {
     configStore.clear();
@@ -438,7 +446,7 @@ test('class-names readLogTail bounds multi-MB files, tolerates ENOENT and rotati
             },
         });
         await learnClassNames(logFolder as never);
-        assert.equal(selectPart({ key: 'myKey' } as never, 1), '.ced-42-myKey-1');
+        assert.equal(selectPart({ key: 'myKey' } as never, 'text'), '.ced-42-myKey-1');
     } finally {
         await rm(dir, { recursive: true, force: true });
     }
@@ -594,6 +602,33 @@ test('formula caches enforce renderer limit (4) and per-renderer count and char-
     assert.equal(countCache.countChars(), 10);
 });
 
+test('locateTokens splits multi-piece tokens across blockquote and list prefixes without crashing', () => {
+    const text = '> ```c\n> /* one\n> two */\n> ```';
+    const piece1From = text.indexOf('/* one\n');
+    const piece1To = piece1From + '/* one\n'.length;
+    const piece2From = text.indexOf('two */');
+    const piece2To = piece2From + 'two */'.length;
+    const block = {
+        language: 'c',
+        pieces: [
+            { from: piece1From, to: piece1To },
+            { from: piece2From, to: piece2To },
+        ],
+    };
+    const tokens = [...locateTokens(text, block, (code) => [
+        // Single comment token spanning across both pieces plus an out-of-range tail token.
+        { from: 0, to: code.length, color: '#7f848e', isItalic: true, isBold: false },
+        { from: code.length + 5, to: code.length + 10, color: '#ffffff', isItalic: false, isBold: false },
+    ])];
+    assert.equal(tokens.length, 2);
+    assert.equal(text.slice(tokens[0].from, tokens[0].to), '/* one\n');
+    assert.equal(text.slice(tokens[1].from, tokens[1].to), 'two */');
+    // Neither span may include the '> ' blockquote prefix.
+    assert.ok(!text.slice(tokens[0].from, tokens[0].to).includes('>'));
+    assert.ok(!text.slice(tokens[1].from, tokens[1].to).includes('>'));
+    assert.deepEqual([...locateTokens(text, { language: 'c', pieces: [] }, () => [{ from: 0, to: 2, color: '#fff', isItalic: false, isBold: false }])], []);
+});
+
 test('highlighter cache uses true LRU eviction with a 200-entry cap', async () => {
     const theme = {
         name: 'lru-dark',
@@ -656,4 +691,16 @@ test('markup findLineStart handles offset 0 on newline-prefixed text and listTab
     const second = listTables(markups);
     assert.equal(first.length, 1);
     assert.equal(first, second);
+});
+
+test('styles clampInt and clampFloat validate bounds before flooring', () => {
+    assert.equal(clampInt(0.5, 4, 1, 32), 1);
+    assert.equal(clampInt(0, 4, 1, 32), 4);
+    assert.equal(clampInt(-5, 4, 1, 32), 4);
+    assert.equal(clampInt(0, 600, 0, 100_000), 0);
+    assert.equal(clampInt(1e300, 600, 0, 100_000), 100_000);
+    assert.equal(clampInt(Number.NaN, 4, 1, 32), 4);
+    assert.equal(clampFloat(0.5, 12, 6, 128), 6);
+    assert.equal(clampFloat(0, 12, 6, 128), 12);
+    assert.equal(clampFloat(1.5, 0, 0, 256), 1.5);
 });

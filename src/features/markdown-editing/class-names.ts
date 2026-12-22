@@ -1,13 +1,11 @@
 import { open, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
 
-const MAX_LOG_TAIL_BYTES = 64 * 1024;
-
 // What VS Code puts in front of the key of a decoration type when it names the classes of its elements.
 let prefix: string | undefined;
 let learning: Promise<void> | undefined;
 
-// Reads at most MAX_LOG_TAIL_BYTES from the tail of a log file past offset, falling back to 0 on rotation and '' on read failure.
+// Reads at most 64 KB from the tail of a log file past offset, falling back to 0 on rotation and '' on read failure.
 export async function readLogTail(file: string, offset: number): Promise<string> {
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
@@ -17,7 +15,7 @@ export async function readLogTail(file: string, offset: number): Promise<string>
         const from = size < safeOffset ? 0 : safeOffset;
         const available = size - from;
         if (available <= 0) return '';
-        const length = Math.min(available, MAX_LOG_TAIL_BYTES);
+        const length = Math.min(available, 64 * 1024);
         const start = size - length;
         const buffer = Buffer.allocUnsafe(length);
         const { bytesRead } = await handle.read(buffer, 0, length, start);
@@ -98,7 +96,10 @@ export function learnClassNames(logFolder: vscode.Uri, signal?: AbortSignal): Pr
     return learning;
 }
 
-// The selector for what the text of a decoration type gets, for a rule of another type: 0 is the background, 1 the text itself, 3 what stands before it and 4 what stands after it. With only a part of a name the browser checks all elements again whenever one changes, which takes several times as long.
-export function selectPart({ key }: vscode.TextEditorDecorationType, part: 0 | 1 | 3 | 4): string {
-    return prefix ? `.ced-${prefix}${key}-${part}` : `[class*="-${key}-${part}"]`;
+export type DecorationPart = 'background' | 'text' | 'before' | 'after';
+
+// The selector for what the text of a decoration type gets, for a rule of another type. With only a part of a name the browser checks all elements again whenever one changes, which takes several times as long.
+export function selectPart({ key }: vscode.TextEditorDecorationType, part: DecorationPart): string {
+    const slot = part === 'background' ? 0 : part === 'text' ? 1 : part === 'before' ? 3 : 4;
+    return prefix ? `.ced-${prefix}${key}-${slot}` : `[class*="-${key}-${slot}"]`;
 }

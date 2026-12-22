@@ -1,9 +1,8 @@
-import { formatInlineFormula, growToSymbols } from './draw.ts';
 import type { FormulaRenderer } from './formula.ts';
 import type { CodeHighlighter, CodeToken } from './highlighter.ts';
-import type { Span, Table, TableCell } from './markup.ts';
-import { writeWidthLimit } from './styles.ts';
-import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, layoutTable, LONGEST_WHOLE_WORD, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, weighCutWords, widenColumns } from './table-layout.ts';
+import { findLineStart, growToSymbols, isTouching, type Selection, type Span, type Table, type TableCell } from './markup.ts';
+import { formatInlineFormula, writeWidthLimit } from './styles.ts';
+import { breakCellLines, type CellUnit, CLOSEST_LINES, countCellLines, countColumns, countFrameColumns, countSourceLines, createSourceBreaker, findLineStarts, fitTableRows, graphemeSegmenter, layoutTable, LONGEST_WHOLE_WORD, MAX_COLUMNS, measureCharacter, measureLongestWord, planWidths, shareWidths, type TableLayout, weighCutWords, widenColumns } from './table-layout.ts';
 
 export interface EditorMetrics {
     fontFamily: string;
@@ -12,6 +11,10 @@ export interface EditorMetrics {
     lineHeight: number;
     // In columns.
     tabSize: number;
+    wordWrap: string;
+    wordWrapColumn: number;
+    hasMinimap: boolean;
+    scrollbarWidth: number;
     // What the editor keeps free at the right end of a line.
     rightMargin: number;
     // The wrap column that the settings ask for, when the window has room for this many columns.
@@ -21,12 +24,6 @@ export interface EditorMetrics {
     // The width of the cursor in pixels, and VS Code's name for the way it blinks.
     cursorWidth: number;
     cursorBlinking: string;
-}
-
-// Both ends of a selection as places in the file. A cursor has both at the same place.
-export interface Selection {
-    anchor: number;
-    active: number;
 }
 
 // A stretch of the source of a row that takes clicks, or that tells such stretches where they are drawn. Its places are counted from the start of the row, and styleTarget turns its key into CSS.
@@ -105,16 +102,25 @@ interface Bucket {
 // The table is a small web page inside pictures, each for a few rows. Each row of the source shows the stretch of its picture that lies over its lines. The page picks the layout for the width it gets, because an extension cannot ask how wide the editor is. The cursor is a picture as well: the real one stays in the hidden source.
 export function createTableRenderer({ foreground, background, link, muted, cursor, selection, inactiveSelection, highlight }: { link: string; muted: string; cursor: string; selection: string; inactiveSelection: string } & Pick<CodeHighlighter, 'foreground' | 'background' | 'highlight'>): TableRenderer {
     // The narrowest and the widest editor that a table has a layout for.
-    const [minColumns, maxColumns] = [10, 500];
-    const segmenter = new Intl.Segmenter();
+    const [minColumns, maxColumns] = [10, MAX_COLUMNS];
+    const MAX_CACHED_TABLES = 200;
+    const MAX_CACHE_CHARS = 25_000_000;
     const cache = new Map<string, { size: number; table: DrawnTable }>();
     let cacheSize = 0;
+    const evictCache = (protectedKey?: string, maxEntries = MAX_CACHED_TABLES) => {
+        for (const [oldKey, { size }] of cache) {
+            if (cache.size <= maxEntries && cacheSize <= MAX_CACHE_CHARS) break;
+            if (oldKey === protectedKey) continue;
+            cache.delete(oldKey);
+            cacheSize -= size;
+        }
+    };
     return (text, table, id, metrics, selections, cursors, overhang, formulas, columnsBefore = []) => {
         const tokens = highlight(text.slice(table.from, table.to), 'markdown');
-        const firstLine = text.lastIndexOf('\n', table.rows[0].from - 1) + 1;
-        const marks = selections.map(({ anchor, active }) => ({ active, from: Math.min(anchor, active), to: Math.max(anchor, active) })).filter(({ from, to }) => from <= table.to && to >= firstLine);
+        const firstLine = findLineStart(text, table.rows[0].from);
+        const marks = selections.map(({ anchor, active }) => ({ active, from: Math.min(anchor, active), to: Math.max(anchor, active) })).filter((span) => isTouching(span, { from: firstLine, to: table.to }));
         // The colors and the formulas can arrive after the first drawing.
-        const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], id, overhang, metrics, metrics.styleContainer('.view-lines'), metrics.findWrapColumn(minColumns), metrics.findWrapColumn(maxColumns), tokens.length, formulas?.definitions, columnsBefore, [...marks.map(({ active, from, to }) => [active, from, to]), ...cursors.filter(({ from, to }) => from <= table.to && to >= table.from).map(({ from, to }) => [from, to])].map((offsets) => offsets.map((offset) => Math.max(-1, Math.min(offset, table.to + 1) - table.from)))]);
+        const key = JSON.stringify([text.slice(table.from, table.to), table.rows[0].lines[0], id, overhang, metrics, tokens.length, formulas?.definitions, columnsBefore, [...marks.map(({ active, from, to }) => [active, from, to]), ...cursors.filter((cursor) => isTouching(cursor, table)).map(({ from, to }) => [from, to])].map((offsets) => offsets.map((offset) => Math.max(-1, Math.min(offset, table.to + 1) - table.from)))]);
         const known = cache.get(key);
         if (known) {
             // The tables that were used last are the last ones to go.
@@ -123,16 +129,13 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             return known.table;
         }
         // Each keystroke and each move of the cursor in a table draws it again, and a long table takes a few megabytes.
-        for (const [oldKey, { size }] of cache) {
-            if (cacheSize < 25_000_000) break;
-            cache.delete(oldKey);
-            cacheSize -= size;
-        }
+        evictCache(undefined, MAX_CACHED_TABLES - 1);
         const { source, columns, drawRow, drawPart } = planTable();
         const count = (size: number) => {
             if (cache.get(key) !== entry) return;
             entry.size += size;
             cacheSize += size;
+            evictCache(key);
         };
         const entry = {
             size: 0,
@@ -215,7 +218,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const column = contents.map((cells) => cells.findIndex((content) => content && marks.some(({ active }) => content.cell.room.from <= active && active <= content.cell.room.to))).find((index) => index >= 0);
                 if (column === undefined || before.widths.length !== alignments.length) return before;
                 const replace = (width: number) => before.widths.map((other, i) => (i === column ? width : other));
-                const isEnough = (width: number) => (layoutTable(() => replace(width), linesAtRest, counts, 0, fontSize, lineHeight, overhang, [before.padding], CLOSEST_LINES)?.lineHeight ?? 0) >= before.lineHeight;
+                const isEnough = (width: number) => (fitTableRows(replace(width), before.padding, linesAtRest, counts, fontSize, lineHeight, overhang, CLOSEST_LINES)?.lineHeight ?? 0) >= before.lineHeight;
                 let least = Math.max(before.widths[column], wholeWordsIfWide[column]);
                 let most = Math.max(least, widthsAtRest[column]);
                 while (least < most) {
@@ -324,7 +327,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
             // VS Code scrolls sideways as far as its widest line reaches. The text in a line is as wide as the line with its padding, and the rules that ask the line for its width see it without. VS Code also scrolls to the place of a click, and a click on a button of the table is one on the end of a row, so that end is next to the right edge of the table (--behind).
             const linePlaces = writeLimits(mergeBuckets(buckets.map(({ layout, isWide }) => (layout ? `--d: block; --i: inline;${isWide ? ` --behind: calc(${writeRight(layout)} - 30px); box-sizing: content-box; padding-right: calc(${writeWidth(layout)} - 100cqw);` : ''}` : undefined))));
             const half = Math.floor(lineHeight / 2);
-            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end;${linePlaces} }`;
+            const source = `font-size: 0 !important; ${metrics.styleContainer('.view-lines')}${shows} .view-line:has(&) { --f: ${fontSize}px; --b: ${lineHeight}px; --m: ${half}px; --table: ${nameTableAnchor(id)}; --start: ${nameTableAnchor(id, 'start')}; --end: ${nameTableAnchor(id, 'end')};${linePlaces} }`;
 
             // In lines this close, the tail of a letter such as g reaches a pixel below its line, and there is a free pixel above the letters.
             const isClose = (textHeight: number) => textHeight < 1.2 * fontSize;
@@ -416,7 +419,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const away = shown.some(({ hasSelection }) => hasSelection) ? ` .view-overlays:not(.focused) & { background-image: ${encode(body, 'class="away"')}; }` : '';
                 // The lines of each row and the lines above it in the picture, which styleRowPicture reads. The picture is as tall as the rows can get, and the page in it fills only the lines that they take at its width.
                 const slices = writeLimits(mergeBuckets(buckets.map((bucket, i) => bucket.layout && `${bucket.counts.slice(first, last + 1).map((count, k) => `--o${k}: ${bucket.ends[first + k] - count - bucket.ends[first] + bucket.counts[first]}; --n${k}: ${count};`).join(' ')} --right: calc(${writeRight(bucket.layout)}); ${last === contents.length - 1 ? `--foot${last - first}: ${bucket.ends[last] * lineHeight - bucket.layout.tops[last] - bucket.layout.heights[last]}px;` : ''} ${growPicture(bucket, i)}`)));
-                return `.cdr:is(<part ${id} ${part}>):not(&) { --left: ${indent}ch;${last === contents.length - 1 ? ` --last${last - first}: --markdown-table-${id}-end;` : ''} background-image: ${encode(body, '')}; background-size: 100% calc(${height}px + var(--taller, 0px));${slices}${away} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`;
+                return `.cdr:is(<part ${id} ${part}>):not(&) { --left: ${indent}ch;${last === contents.length - 1 ? ` --last${last - first}: ${nameTableAnchor(id, 'end')};` : ''} background-image: ${encode(body, '')}; background-size: 100% calc(${height}px + var(--taller, 0px));${slices}${away} } ${metrics.styleContainer('.view-overlays', `<part ${id} ${part}>`)}`;
             };
 
             // A piece whose source is in this line of the editor as a whole, at every width of the bucket, and so in no other line of the row.
@@ -424,7 +427,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 const { from, lines: [source] } = table.rows[row];
                 const breakSource = createSourceBreaker(source, tabSize);
                 const [narrow, wide] = [buckets[bucket].columns, (buckets[bucket + 1]?.columns ?? maxColumns + 1) - 1].map((columns) => breakSource(findWrapColumn(columns)));
-                const lineFrom = text.lastIndexOf('\n', from - 1) + 1;
+                const lineFrom = findLineStart(text, from);
                 for (const [column, pieces] of readRow(row).pieces.entries()) {
                     const units = contents[row][column]?.units ?? [];
                     const piece = pieces.findIndex((first, k) => units.length > 0 && units[first].at >= lineFrom + wide[line] && units[(pieces[k + 1] ?? units.length) - 1].end <= lineFrom + (narrow[line + 1] ?? source.length));
@@ -452,8 +455,9 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 // What depends on the widths of the columns alone: the lines of text, and where the columns and the pieces are from left to right.
                 const readShape = remember((shape) => {
                     const { widths, padding } = buckets[shape].layout!;
+                    const colOffsets = widths.reduce((sums, width) => [...sums, sums.at(-1)! + width + padding], [0]);
                     // The last cell of the row reaches to the right end of the editor.
-                    const lefts = [...widths, 0].map((_width, column) => `--l${column}: ${column > lastCell ? '200000px' : `calc(${indent + widths.slice(0, column).reduce((sum, width) => sum + width + padding, 0)}ch + ${column}px)`};`);
+                    const lefts = [...widths, 0].map((_width, column) => `--l${column}: ${column > lastCell ? '200000px' : `calc(${indent + colOffsets[column]}ch + ${column}px)`};`);
                     // The units of a line of text of a cell that are drawn, the columns that stay free beside them, and how many of those the alignment puts in front.
                     const measureLine = (column: number, line: number) => {
                         const units = cells[column]!.units;
@@ -482,12 +486,12 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                             return [`--v${column}-${k}: ${place};`, ...(isLast && room > 0 ? [`--w${column}-${k}: ${room};`] : [])];
                         });
                     });
-                    return { places: `--pad: ${padding / 2}; ${[...lefts, ...piecePlaces].join(' ')}`, measureLine, findLine };
+                    return { places: `--pad: ${padding / 2}; ${[...lefts, ...piecePlaces].join(' ')}`, colOffsets, measureLine, findLine };
                 });
                 for (const [i, { counts, ends, layout, shape }] of buckets.entries()) {
                     if (!layout) continue;
-                    const { places, measureLine, findLine } = readShape(shape);
-                    const { widths, padding } = layout;
+                    const { places, colOffsets, measureLine, findLine } = readShape(shape);
+                    const { padding } = layout;
                     const height = counts[row] * lineHeight;
                     const top = ends[row] * lineHeight - height;
                     const textTop = findTextTop(layout, row);
@@ -497,14 +501,14 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     if (isTight) {
                         const { units } = cells[lastCell]!;
                         const { start, end, shift } = units.length > 0 ? measureLine(lastCell, findLine(lastCell, units.length - 1)) : { start: 0, end: 0, shift: 0 };
-                        tails[i] = `--tail: calc(${indent + widths.slice(0, lastCell).reduce((sum, width) => sum + width + padding, 0) + padding / 2 + shift + positions[lastCell][end] - positions[lastCell][start]}ch + ${lastCell + (units.length > 0 && units.at(-1)!.end < cells[lastCell]!.span.to ? -1 : 1)}px);`;
+                        tails[i] = `--tail: calc(${indent + colOffsets[lastCell] + padding / 2 + shift + positions[lastCell][end] - positions[lastCell][start]}ch + ${lastCell + (units.length > 0 && units.at(-1)!.end < cells[lastCell]!.span.to ? -1 : 1)}px);`;
                     }
                     caretSpots[i] = carets.map(({ column, slot }) => {
                         const line = findLine(column, slot);
                         const { start, end, shift } = measureLine(column, line);
                         const top = rowTop + textTop + line * layout.lineHeight;
                         // The text of a cell starts behind the lines to the left of the columns up to its own, and behind half the space between two columns.
-                        const columns = widths.slice(0, column).reduce((sum, width) => sum + width + padding, 0) + padding / 2 + shift + positions[column][Math.min(slot, end)] - positions[column][start];
+                        const columns = colOffsets[column] + padding / 2 + shift + positions[column][Math.min(slot, end)] - positions[column][start];
                         return { top, bottom: height - top, left: `calc(${columns}ch + ${column + 1}px)`, height: layout.lineHeight };
                     });
                     openLines[i] = [...new Set(carets.flatMap(({ column, slot }) => {
@@ -535,7 +539,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 };
 
                 const { from, to, lines } = table.rows[row];
-                const lineFrom = text.lastIndexOf('\n', from - 1) + 1;
+                const lineFrom = findLineStart(text, from);
                 const lineStarts = narrowest ? findLineStarts(lines[0], findWrapColumn(narrowest.columns), tabSize) : [];
                 const targets: ClickTarget[] = [];
                 const addTarget = (start: number, end: number, key: string) => targets.push({ from: start - from, to: end - from, key });
@@ -667,7 +671,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
         function readCell(cell: TableCell, { from, to }: Span, touching: Span[], rowColors: CodeToken[]): Unit[] {
             const { inside } = cell;
             const spans = touching.map((cursor) => growToSymbols(cursor, inside));
-            const isTouched = (span: Span) => spans.some((cursor) => cursor.from <= span.to && cursor.to >= span.from);
+            const isTouched = (span: Span) => spans.some((cursor) => isTouching(cursor, span));
             // What a cursor touches shows as it is written.
             const drawn = inside.filter(({ source }) => !source || !isTouched(source));
             const colors = rowColors.filter((token) => token.from < to && token.to > from);
@@ -707,7 +711,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     (has('emphasis') || color?.isItalic) && 'font-style: italic',
                     (has('link') || has('strikethrough')) && `text-decoration: ${has('link') ? 'underline' : ''} ${has('strikethrough') ? 'line-through' : ''}; text-underline-offset: 0.2em`,
                 ].filter(Boolean).join('; ');
-                for (const { segment, index } of segmenter.segment(text.slice(start, edges[i + 1]))) {
+                for (const { segment, index } of graphemeSegmenter.segment(text.slice(start, edges[i + 1]))) {
                     const at = start + index;
                     // A pipe with a backslash in front is a pipe in the text of the cell.
                     if (segment === '\\' && text[at + 1] === '|' && !isTouched({ from: at, to: at + 2 })) continue;
@@ -734,18 +738,22 @@ export function createTableRenderer({ foreground, background, link, muted, curso
 // The CSS for what is over the first or the last line of a row: the stretch of the picture of its part that lies over the lines of the row (--n), below the ones above it (--o). VS Code draws only what belongs to a line in view, so together the two keep the lines covered while one end of the row is scrolled out. Being in front covers the real cursor and the marks that a search leaves on the hidden source, and clicks pass through. The name is for the lines of the row that styleLines ties to the picture. A box over the cells has names for the buttons at the edges of the table, and ends above the space that the last row can leave free (--foot). Which row is the last one can change while its picture stays, so that comes from the rule for its part (--last).
 export function styleRowPicture(id: number, row: number, edge: 'top' | 'bottom', lineHeight: number): string {
     const [lines, above] = [`var(--n${row % PART_SIZE}, 0)`, `var(--o${row % PART_SIZE}, 0)`];
-    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat; &::after { content: ''; position: absolute; left: var(--left); top: 0; width: calc(var(--right) - var(--left)); bottom: var(--foot${row % PART_SIZE}, 0); anchor-name: --markdown-table-${id}, ${row === 0 ? `--markdown-table-${id}-start, ` : ''}var(--last${row % PART_SIZE}, --markdown-table-${id}); }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
+    return `anchor-name: ${nameAnchor(id, row, edge)}; z-index: 1; pointer-events: none; left: 0 !important; width: var(--wide, 100cqw) !important; top: ${edge === 'top' ? '0' : `calc((1 - ${lines}) * ${lineHeight}px)`}; height: calc(${lines} * ${lineHeight}px) !important; background-position: 0 calc(${above} * -${lineHeight}px); background-repeat: no-repeat; &::after { content: ''; position: absolute; left: var(--left); top: 0; width: calc(var(--right) - var(--left)); bottom: var(--foot${row % PART_SIZE}, 0); anchor-name: ${nameTableAnchor(id)}, ${row === 0 ? `${nameTableAnchor(id, 'start')}, ` : ''}var(--last${row % PART_SIZE}, ${nameTableAnchor(id)}); }${edge === 'top' ? '' : ` ${HIDE_SECOND}`}`;
 }
 
 // Of two pictures that draw the same, the one from the last line of a row is there only while the one from its first line, <top>, is out of view.
 const HIDE_SECOND = '.view-overlays:has(<top>) & { display: none; }';
 
+function nameTableAnchor(id: number, suffix?: string): string {
+    return suffix ? `--markdown-table-${id}-${suffix}` : `--markdown-table-${id}`;
+}
+
 function nameAnchor(id: number, row: number, edge: 'top' | 'bottom'): string {
-    return `--markdown-table-${id}-${row}-${edge}`;
+    return nameTableAnchor(id, `${row}-${edge}`);
 }
 
 // The CSS of one kind of click target, and the rules that it needs outside of its own elements, which name the kind and the marker at the start of a piece. The source of a cell is its own click target: the row moves its lines of the editor to the top of its picture, and each stretch of source that is drawn lies invisibly over its drawn text, where VS Code finds the character under the mouse. A stretch gets from its row where the row and the columns are (--t, --g, --y, --h, --pad, --l, --f, --b, --m), and from its piece where the piece is (--v, which the row writes as one number, and --w for the columns that stay free behind its line).
-export function styleTarget(key: string): { source?: string; before?: string; rules?: (target: string, nameTarget: (key: string) => string) => string } {
+export function styleTarget(key: string): { source?: string; before?: string; growth?: 'open' | 'open-closed' | 'closed'; rules?: (target: string, nameTarget: (key: string) => string) => string } {
     const [kind, ...numbers] = key.split(' ');
     const [first, second] = numbers.map(Number);
     const read = (divisor: number, size: number) => `mod(round(down, calc(var(--v) / ${divisor}), 1), ${size})`;
@@ -757,6 +765,7 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
     switch (kind) {
         // A stretch of drawn source. It is a box of its own on the line of text of its piece, one pixel larger than the text to the left and at the bottom: a point on the edge between two boxes would hit neither as text. The mouse on it puts it in front of its neighbors.
         case 'text': return {
+            growth: 'open',
             source: drawn(`.view-line &:not(:empty) {
                 --isOnFirst: ${isOnFirst};
                 --line: round(down, calc(var(--v) / 65536), 1);
@@ -788,7 +797,7 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         // The place between two pieces, where the second one starts. The numbers are the ones of that piece. A cell without text has no pieces.
         case 'edge': return { source: `--next: calc(var(--l${first}) + 1px + (var(--pad) + mod(var(--v${first}-${second}, 0), 4096) / 2) * 1ch);` };
         // The whole source of a piece, drawn or not. The numbers are its column and its place among the pieces of its cell. Its text is drawn from --x on.
-        case 'piece': return { source: `--v: var(--v${first}-${second}); --w: var(--w${first}-${second}, 0); --l: var(--l${first}); --e: ${first === 0 ? '0px' : `var(--l${first})`}; --x: calc(var(--l) + 1px + (var(--pad) + mod(var(--v), 4096) / 2) * 1ch);` };
+        case 'piece': return { growth: 'open-closed', source: `--v: var(--v${first}-${second}); --w: var(--w${first}-${second}, 0); --l: var(--l${first}); --e: ${first === 0 ? '0px' : `var(--l${first})`}; --x: calc(var(--l) + 1px + (var(--pad) + mod(var(--v), 4096) / 2) * 1ch);` };
         // The first character of a hidden symbol. VS Code takes a click to the nearest place that it can measure, so the place in front of a symbol measures where the symbol is in the drawn text, and not where its source is laid out. The numbers are twice the columns in front of the symbol in its piece, and whether the symbol is one character long: the place behind such a symbol is one more that VS Code can measure, and the two must not measure the same, so the symbol is almost a pixel to the left.
         case 'symbol': return { source: change(`position: absolute; left: calc(var(--x) + ${first / 2}ch${second ? ' - 0.9px' : ''}); top: 0; width: 0; height: 0; overflow: hidden; font-size: var(--f) !important;`) };
         // Source that a click must not land in, such as the other characters of a hidden symbol. VS Code cannot measure a place among them.
@@ -800,7 +809,7 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         // The source of a picture. It has no look of its own.
         case 'picture': return { source: '--picture: 1;' };
         // A place where the layout of the source starts anew. The number is twice the columns in front of the place in its piece.
-        case 'marker': return { before: `content: '\\A\\200B'; display: var(--i, none); padding-right: ${first / 2}ch; font-size: var(--f); vertical-align: top; white-space: pre;` };
+        case 'marker': return { growth: 'open', before: `content: '\\A\\200B'; display: var(--i, none); padding-right: ${first / 2}ch; font-size: var(--f); vertical-align: top; white-space: pre;` };
         // A character that may not be one column wide, in a box of the width that it has in the picture. The number is that width in columns.
         case 'box': return { source: change(`display: inline-flex; justify-content: center; width: ${first}ch; overflow: hidden;`) };
         // The first and the last character of the source of a formula, each as wide as half the formula, so that a click on a half puts the cursor on that side of the formula. The first character is stretched to the whole width of the formula, so a click on the half that shows is in front of it. The last one is far to the left, so a click is behind it. The number is the width of the formula in columns.
@@ -816,7 +825,7 @@ export function styleTarget(key: string): { source?: string; before?: string; ru
         case 'cell': {
             const left = first === 0 ? '0px' : `var(--l${first})`;
             // A marker and the target for the whole row can stand between the two. A letter that was just typed is the source of the box, and what follows it starts at its right edge.
-            return { source: change('margin-right: 0 !important; letter-spacing: 0 !important;'), rules: (target) => drawn(`.view-line > span > :is(${target}, ${target} + :empty, ${target} + :empty + :empty) + :not(:empty):not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
+            return { growth: 'open', source: change('margin-right: 0 !important; letter-spacing: 0 !important;'), rules: (target) => drawn(`.view-line > span > :is(${target}, ${target} + :empty, ${target} + :empty + :empty) + :not(:empty):not(&) { --at-x: calc(var(--l${first}) + 1px + var(--pad) * 1ch); margin: 0 calc(0px - var(--at-x)) 0 var(--at-x); color: transparent !important; font-size: var(--f) !important; letter-spacing: -1ch; vertical-align: top; }`), before: `content: ''; display: var(--d, none); position: absolute; font-size: var(--f); left: ${left}; top: var(--t); width: calc(var(--l${first + 1}) - ${left}); height: var(--g); z-index: 2; pointer-events: auto;` };
         }
         default: throw new Error(`No click target is called ${kind}.`);
     }
@@ -856,7 +865,7 @@ export function styleColumnButton(): string {
 // The rules that show the buttons of a table while the mouse is on one of its rows. They go with the CSS for the source of the table.
 export function styleHoveredTable(id: number, hasRowButton: boolean): string {
     const lines = '.view-lines:has(> .view-line:hover > span > &)';
-    return `${lines}::before { --table: --markdown-table-${id}; --start: --markdown-table-${id}-start; --end: --markdown-table-${id}-end; }${hasRowButton ? ` ${lines}::after { --end: --markdown-table-${id}-end; }` : ''}`;
+    return `${lines}::before { --table: ${nameTableAnchor(id)}; --start: ${nameTableAnchor(id, 'start')}; --end: ${nameTableAnchor(id, 'end')}; }${hasRowButton ? ` ${lines}::after { --end: ${nameTableAnchor(id, 'end')}; }` : ''}`;
 }
 
 // The rules for both buttons. The button below a table, which adds a row, lies over the blank line there. In a blank line VS Code takes a click on anything that is in a line for a click on the blank line itself, so this button belongs to the element around all lines. It shows when the mouse comes from the table, whose rows give it a name from the picture of the last row (--end). With the mouse on the button it is on no line, so a change of the name that takes a day keeps it. A mouse that comes from below finds the blank line, where a click still puts the cursor. VS Code makes a row anew for each letter that is typed in it, and the mouse is on no line then until the next picture. So the button at the right edge is drawn a second time behind itself, in the same way as the other one, and the darker shade comes a little later. Both buttons are gone while something is dragged over them.

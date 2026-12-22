@@ -1,5 +1,14 @@
 import { open, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
+import { setLru, touchLru } from './lru.ts';
+import { clampInt } from './styles.ts';
+
+export interface ImageSettings {
+    // Maximum height in pixels; 0 means unlimited height fitted to editor width.
+    imageMaxHeight: number;
+    // Maximum width in pixels; 0 means fit available editor width without upscaling past natural width.
+    imageMaxWidth: number;
+}
 
 export interface LocatedImage {
     // For a hover, and for the url() of a style.
@@ -9,7 +18,7 @@ export interface LocatedImage {
     iconUri: vscode.Uri;
     size?: ImageSize;
     // Increments when a cached local image changes on disk so callers refresh rendered img nodes.
-    revision?: number;
+    revision: number;
 }
 
 // In pixels.
@@ -19,7 +28,31 @@ export interface ImageSize {
 }
 
 interface ImageLocator extends vscode.Disposable {
-    locate: (document: vscode.TextDocument, address: string) => LocatedImage | undefined;
+    locate: (document: vscode.TextDocument, address: string, allowRemoteFetch?: boolean | (() => boolean)) => LocatedImage | undefined;
+}
+
+export function readImageSettings(): ImageSettings {
+    const config = vscode.workspace.getConfiguration('ideCustomizations.markdownEditing');
+    return {
+        imageMaxHeight: clampInt(config.get<unknown>('imageMaxHeight', 600), 600, 0, 100_000),
+        imageMaxWidth: clampInt(config.get<unknown>('imageMaxWidth', 0), 0, 0, 100_000),
+    };
+}
+
+// Computes the target CSS max-width in pixels for a known natural size without upscaling past natural dimensions.
+export function computeImageMaxWidth(size: ImageSize | undefined, { imageMaxHeight, imageMaxWidth }: ImageSettings): number | undefined {
+    if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height) || size.width <= 0 || size.height <= 0) return undefined;
+    let maxWidth = imageMaxWidth > 0 ? Math.min(size.width, imageMaxWidth) : size.width;
+    if (imageMaxHeight > 0) maxWidth = Math.min(maxWidth, Math.floor(imageMaxHeight * (size.width / size.height)));
+    return Math.max(1, Math.floor(maxWidth));
+}
+
+// Computes a readable hover preview width in pixels that honors configured limits without exceeding the natural image size.
+export function computeHoverWidth(size: ImageSize | undefined, settings: ImageSettings): number {
+    const maxWidth = computeImageMaxWidth(size, settings);
+    if (maxWidth !== undefined) return settings.imageMaxWidth > 0 ? maxWidth : Math.min(maxWidth, 600);
+    if (settings.imageMaxWidth > 0) return settings.imageMaxWidth;
+    return settings.imageMaxHeight > 0 ? Math.min(settings.imageMaxHeight, 600) : 600;
 }
 
 interface CachedImage {
@@ -32,8 +65,6 @@ interface CachedImage {
 
 // Maximum bytes read from local or remote image files to parse their dimension headers.
 const MAX_HEADER_BYTES = 64 * 1024;
-// Minimum interval before re-stating a cached local image on disk.
-const LOCAL_STAT_TTL_MS = 2_000;
 const MAX_CACHED_IMAGES = 500;
 
 // Gives the addresses the window can load an image from. The image is looked for first, and onFound runs when it turns out to be there or changes on disk.
@@ -44,16 +75,18 @@ export function createImageLocator(onFound: () => void): ImageLocator {
     const controller = new AbortController();
     let isDisposed = false;
 
-    const locate = (document: vscode.TextDocument, address: string): LocatedImage | undefined => {
+    const locate = (document: vscode.TextDocument, address: string, allowRemoteFetch: boolean | (() => boolean) = true): LocatedImage | undefined => {
         if (isDisposed) return undefined;
         if (/^https:/i.test(address)) {
             if (!URL.canParse(address)) return undefined;
             const { href } = new URL(address);
             const cached = touchLru(found, href);
             if (cached) return { uri: escapeAddress(href), cssAddress: escapeAddress(href), iconUri: vscode.Uri.parse(href), size: cached.size, revision: cached.revision };
+            const allowed = typeof allowRemoteFetch === 'function' ? allowRemoteFetch() : allowRemoteFetch;
+            if (!allowed) return undefined;
             // An image that did not load is left alone for a minute.
             if (Date.now() - (askedAt.get(href) ?? -Infinity) > 60_000) {
-                setLru(askedAt, href, Date.now(), 500);
+                setLru(askedAt, href, Date.now(), MAX_CACHED_IMAGES);
                 void fetch(href, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) }).then(async (response) => {
                     if (isDisposed) {
                         await response.body?.cancel().catch(() => undefined);
@@ -90,7 +123,7 @@ export function createImageLocator(onFound: () => void): ImageLocator {
         const cached = touchLru(found, key);
         if (cached) {
             // Periodically re-stat cached local files so disk edits, replacements, or deletions update live.
-            if (!asking.has(key) && Date.now() - (cached.checkedAt ?? 0) > LOCAL_STAT_TTL_MS) {
+            if (!asking.has(key) && Date.now() - (cached.checkedAt ?? 0) > 2_000) {
                 asking.add(key);
                 void refreshLocalImage(file, key, cached, found, () => isDisposed, onFound).finally(() => asking.delete(key));
             }
@@ -127,24 +160,6 @@ export function createImageLocator(onFound: () => void): ImageLocator {
     return { locate, dispose };
 }
 
-function touchLru<Value>(map: Map<string, Value>, key: string): Value | undefined {
-    const value = map.get(key);
-    if (value === undefined) return undefined;
-    map.delete(key);
-    map.set(key, value);
-    return value;
-}
-
-function setLru<Value>(map: Map<string, Value>, key: string, value: Value, maxEntries: number): void {
-    map.delete(key);
-    while (map.size >= maxEntries) {
-        const oldest = map.keys().next().value;
-        if (oldest === undefined) break;
-        map.delete(oldest);
-    }
-    map.set(key, value);
-}
-
 // Reads at most MAX_HEADER_BYTES from a regular local file without loading multi-megabyte images into extension host memory.
 async function readLocalImageHead(filePath: string): Promise<{ bytes: Buffer; mtime: number; fileSize: number } | undefined> {
     const handle = await open(filePath, 'r');
@@ -166,31 +181,26 @@ async function readLocalImageHead(filePath: string): Promise<{ bytes: Buffer; mt
 }
 
 async function refreshLocalImage(file: vscode.Uri, key: string, cached: CachedImage, found: Map<string, CachedImage>, isDisposed: () => boolean, onFound: () => void): Promise<void> {
+    const evict = () => {
+        found.delete(key);
+        onFound();
+    };
     try {
         const info = await stat(file.fsPath);
         if (isDisposed()) return;
-        if (!info.isFile() || info.size === 0) {
-            found.delete(key);
-            onFound();
-            return;
-        }
+        if (!info.isFile() || info.size === 0) return evict();
         if (info.mtimeMs === cached.mtime && info.size === cached.fileSize) {
             cached.checkedAt = Date.now();
             return;
         }
         const head = await readLocalImageHead(file.fsPath);
         if (isDisposed()) return;
-        if (!head) {
-            found.delete(key);
-            onFound();
-            return;
-        }
+        if (!head) return evict();
         setLru(found, key, { size: readImageSize(head.bytes), mtime: head.mtime, fileSize: head.fileSize, checkedAt: Date.now(), revision: cached.revision + 1 }, MAX_CACHED_IMAGES);
         onFound();
     } catch {
         if (isDisposed()) return;
-        found.delete(key);
-        onFound();
+        evict();
     }
 }
 

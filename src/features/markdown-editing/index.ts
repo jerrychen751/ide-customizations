@@ -1,19 +1,17 @@
 import * as vscode from 'vscode';
-import { learnClassNames, selectPart } from './class-names.ts';
-import { drawMarkup, type Drawing, type Renderers, type TokenStyle } from './draw.ts';
+import { type DecorationPart, learnClassNames, selectPart } from './class-names.ts';
+import { drawMarkup, type Drawing, type Renderers } from './draw.ts';
 import type { CodeHighlighter } from './highlighter.ts';
 import { createImageZones } from './image-zones.ts';
 import { createImageLocator } from './images.ts';
 import { registerLinkText } from './links.ts';
-import { collectMarkup, type Markup, type MarkupKind, type Span } from './markup.ts';
-import { createMarkupTypes, injectCss, LINE_COLOR, styleFont } from './styles.ts';
+import { collectMarkup, type Markup, type Selection, type Span } from './markup.ts';
+import { createCssRule, createMarkupTypes, injectCss, injectOverlayCss, LINE_COLOR, styleFont, VIEWPORT_MARGIN } from './styles.ts';
 import { findFolds, registerTableKeys } from './table-keys.ts';
-import { createTableRenderer, PART_SIZE, type Selection, styleButtons, styleColumnButton, styleLines, styleRowButton, styleRowTarget, styleTarget } from './table.ts';
+import { createTableRenderer, PART_SIZE, styleButtons, styleColumnButton, styleLines, styleRowButton, styleRowTarget, styleTarget } from './table.ts';
 
 interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 'hidden'> {
     version: number;
-    // Whether formulas were drawn. Until they are, their source takes the room in the columns.
-    hasFormulas: boolean;
     lines: Span;
     targetLines: Span;
     // The folded lines in view.
@@ -29,8 +27,7 @@ interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 
     edits: { version: number; lines: Span; movedFrom: number };
 }
 
-// Lines drawn above and below the ones in view, so that scrolling does not show plain source first. The click targets of tables are many, so they reach less far.
-const MARGIN = 300;
+// Click targets of tables are many, so they reach less far above and below the viewport than VIEWPORT_MARGIN.
 const TARGET_MARGIN = 40;
 
 // The rules for tables name the classes of decorations, so the names come first.
@@ -45,7 +42,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const rowTypes = new Map<string, vscode.TextEditorDecorationType>();
     const editorNumbers = new WeakMap<vscode.TextEditor, number>();
     let editorCount = 0;
-    const targetTypes = new Map<string, vscode.TextEditorDecorationType>();
+    const targetTypes = new Map<string, { type: vscode.TextEditorDecorationType; part: DecorationPart; deps: Set<string> }>();
     const targetRuleTypes = new Map<string, vscode.TextEditorDecorationType>();
     // A decoration cannot say how it looks while the mouse is on something, or while another decoration is on screen. VS Code copies the CSS of a type into its style sheet when the type is made, so a type that no text ever gets carries such a rule. The rules that change with the text have their CSS as the key.
     const ruleTypes: vscode.TextEditorDecorationType[] = [];
@@ -53,16 +50,16 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     // The targets for whole rows come after their place, because a click target of a cell can come before the same place.
     const rowStartType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
     const rowEndType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleRowTarget()) } });
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleLines(selectPart(rowStartType, 4), selectPart(rowEndType, 4)))));
+    ruleTypes.push(createCssRule(styleLines(selectPart(rowStartType, 'after'), selectPart(rowEndType, 'after'))));
     const columnButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, after: { contentText: '', ...injectCss(styleColumnButton()) } });
     const rowButtonType = vscode.window.createTextEditorDecorationType({ rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed, before: { contentText: '', ...injectCss(styleRowButton()) } });
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(styleButtons(selectPart(columnButtonType, 4), selectPart(rowButtonType, 3)))));
+    ruleTypes.push(createCssRule(styleButtons(selectPart(columnButtonType, 'after'), selectPart(rowButtonType, 'before'))));
     // Of a long line, VS Code starts every row but the first one at the left edge, so the bar of a quote takes a part of the space there that VS Code keeps free for the scroll bar.
-    const quoteLine = selectPart(markupTypes.get('quoteLine')!, 1);
-    const quoteRow = `.view-line:not(:has(> span > ${selectPart(markupTypes.get('quoteStart')!, 1)})) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(`${quoteRow} { margin-left: 8px; } ${quoteRow}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`)));
+    const quoteLine = selectPart(markupTypes.get('quoteLine')!, 'text');
+    const quoteRow = `.view-line:not(:has(> span > ${selectPart(markupTypes.get('quoteStart')!, 'text')})) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
+    ruleTypes.push(createCssRule(`${quoteRow} { margin-left: 8px; } ${quoteRow}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`));
     // Antigravity's empty-line and marker inlay hints paint an opaque line-highlight strip past the cursor, covering the code-block tint on the right part of the line.
-    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss('[data-mode-id="markdown"] .antigravity-inlay-hint-widget .background:not(&) { display: none !important; }')));
+    ruleTypes.push(createCssRule('[data-mode-id="markdown"] .antigravity-inlay-hint-widget .background:not(&) { display: none !important; }'));
     const parsed = new WeakMap<vscode.TextDocument, { version: number; markups: Markup[] }>();
     const drawn = new WeakMap<vscode.TextEditor, DrawnState>();
     // The selections that show their symbols, and the version of the file that their places are in. While the mouse moves the cursor, they stay as they were.
@@ -75,7 +72,9 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     let isDisposed = false;
     let pendingDraw: NodeJS.Immediate | undefined;
 
-    const reportError = (error: unknown) => log.error('markdown-editing:', error instanceof Error ? error : String(error));
+    const reportError = (error: unknown) => {
+        if (!isDisposed) log.error('markdown-editing:', error instanceof Error ? error : String(error));
+    };
 
     const parseDocument = (document: vscode.TextDocument): Markup[] => {
         let entry = parsed.get(document);
@@ -104,21 +103,21 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
 
         // The letter spacing has no effect of its own. It makes VS Code measure the line instead of assuming that every character is one cell wide, which keeps the cursor where the text is. What is typed at the end of a heading belongs to it.
         for (const [css, options] of sized) apply(getType(sizedTypes, css, () => ({ letterSpacing: '0px', ...injectCss(css), rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen })), options);
-        for (const [key, options] of tokens) {
-            const { color, isItalic, isBold } = JSON.parse(key) as TokenStyle;
+        for (const [key, { style: { color, isItalic, isBold }, options }] of tokens) {
             apply(getType(tokenTypes, key, () => ({ color, ...styleFont({ isBold, isItalic }) })), options);
         }
         const backgroundNames = new Map<string, string>();
         for (const [css, { range, preferred }] of backgrounds) {
             const hiding = preferred.length > 0 ? `.view-overlays:has(${preferred.map((other) => backgroundNames.get(other)).join()}) & { display: none; }` : '';
-            const type = getType(backgroundTypes, `${css} ${hiding}`, (rule) => ({ backgroundColor: `transparent; ${rule}` }));
-            backgroundNames.set(css, selectPart(type, 0));
+            const type = getType(backgroundTypes, `${css} ${hiding}`, (rule) => injectOverlayCss(rule));
+            backgroundNames.set(css, selectPart(type, 'background'));
             apply(type, [{ range }]);
         }
         // The rules name what they are for by its table and its row. What is not drawn has no elements that a rule could mean.
-        const names = new Map([['start', selectPart(rowStartType, 4)], ['end', selectPart(rowEndType, 4)], ['formula', `:is(${selectPart(markupTypes.get('formula')!, 3)}, ${selectPart(markupTypes.get('formula')!, 4)})`]]);
+        const formulaType = markupTypes.get('formula')!;
+        const names = new Map([['start', selectPart(rowStartType, 'after')], ['end', selectPart(rowEndType, 'after')], ['formula', `:is(${selectPart(formulaType, 'before')}, ${selectPart(formulaType, 'after')})`]]);
         const addRule = (css: string) => {
-            const type = getType(changingRuleTypes, css.replace(/<([a-z]+[\d ]*)>/g, (_name, name: string) => {
+            const resolved = css.replace(/<([a-z]+[\d ]*)>/g, (_name, name: string) => {
                 const known = names.get(name);
                 if (known) return known;
                 if (name.startsWith('piece')) {
@@ -126,35 +125,40 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                     return nameTarget(name);
                 }
                 return ':not(*)';
-            }), (rule) => injectCss(rule));
+            });
+            let type = changingRuleTypes.get(resolved);
+            if (!type) {
+                type = createCssRule(resolved);
+                changingRuleTypes.set(resolved, type);
+            }
             rules.add(type);
             return type;
         };
         for (const [key, { css, ranges }] of tableSources) {
             const type = getType(rowTypes, `${number} ${key} source`, () => ({ letterSpacing: '0px' }));
             apply(type, ranges);
-            addRule(`${selectPart(type, 1)}:not(&) { ${css} }`);
+            addRule(`${selectPart(type, 'text')}:not(&) { ${css} }`);
         }
         for (const [key, { places, lineStyle, range }] of rowSources) {
             // The letter spacing makes VS Code measure the line, as it does for other hidden text. VS Code remembers where it found the characters of a line for as long as it keeps the line, so a row whose click targets move gets a new type, for which VS Code makes the lines of the row anew.
             const type = getType(rowTypes, `${number} ${key} ${places}`, () => ({ letterSpacing: '0px', ...injectCss(places) }));
-            names.set(`row ${key}`, selectPart(type, 1));
+            names.set(`row ${key}`, selectPart(type, 'text'));
             apply(type, [{ range }]);
-            if (lineStyle) addRule(`${selectPart(type, 1)}:not(&) { ${lineStyle} }`);
+            if (lineStyle) addRule(`${selectPart(type, 'text')}:not(&) { ${lineStyle} }`);
         }
-        const getPictureType = (key: string, css: string) => getType(rowTypes, `${number} ${key}`, () => ({ backgroundColor: `transparent; ${css}` }));
+        const getPictureType = (key: string, css: string) => getType(rowTypes, `${number} ${key}`, () => injectOverlayCss(css));
         // The picture from the first line of a row has the key of the one from the last line but for the last word, and comes before it.
-        const nameTop = (key: string) => selectPart(rowTypes.get(`${number} ${key.replace(/bottom$/, 'top')}`)!, 0);
+        const nameTop = (key: string) => selectPart(rowTypes.get(`${number} ${key.replace(/bottom$/, 'top')}`)!, 'background');
         for (const [key, { css, range }] of rowPictures) {
             const type = getPictureType(key, css.replaceAll('<top>', () => nameTop(key)));
             const part = key.replace(/(\d+) \w+$/, (_row, row: string) => `${Math.floor(Number(row) / PART_SIZE)}`);
-            names.set(`part ${part}`, [names.get(`part ${part}`), selectPart(type, 0)].filter(Boolean).join());
+            names.set(`part ${part}`, [names.get(`part ${part}`), selectPart(type, 'background')].filter(Boolean).join());
             apply(type, [{ range }]);
         }
         for (const [key, { css, range }] of carets) {
             const type = getPictureType(key, '');
             apply(type, [{ range }]);
-            addRule(`.cdr${selectPart(type, 0)}:not(&) { ${css.replaceAll('<top>', () => nameTop(key))} }`);
+            addRule(`.cdr${selectPart(type, 'background')}:not(&) { ${css.replaceAll('<top>', () => nameTop(key))} }`);
         }
         // A picture is a long text, so its rule is made anew only when the picture or the rows that show it change.
         const partRules: DrawnState['partRules'] = new Map();
@@ -168,31 +172,42 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         for (const css of lineRules) addRule(css);
         for (const [key, options] of targets) {
             targetKeys.add(key);
-            apply(getTargetType(key), options);
+            apply(getTargetEntry(key).type, options);
         }
         apply(rowStartType, rowTargets.starts);
         apply(rowEndType, rowTargets.ends);
         apply(columnButtonType, buttons.columns);
         apply(rowButtonType, buttons.rows);
-        for (const [kind, type] of markupTypes) apply(type, markup.get(kind as MarkupKind) ?? []);
+        for (const [kind, type] of markupTypes) apply(type, markup.get(kind) ?? []);
         for (const type of previous?.keys.keys() ?? []) if (!keys.has(type)) editor.setDecorations(type, []);
-        drawn.set(editor, { version, lines, targetLines, folds: JSON.stringify(findFolds(editor)), keys, rules, targetKeys, partRules, edits: { version, lines: { from: Infinity, to: -1 }, movedFrom: Infinity }, parts, columns, hasFormulas: Boolean(renderers.findFormulaRenderer), rowsAtRest, hidden });
+        drawn.set(editor, { version, lines, targetLines, folds: JSON.stringify(findFolds(editor)), keys, rules, targetKeys, partRules, edits: { version, lines: { from: Infinity, to: -1 }, movedFrom: Infinity }, parts, columns, rowsAtRest, hidden });
     };
 
-    const getTargetType = (key: string): vscode.TextEditorDecorationType => {
+    const getTargetEntry = (key: string) => {
         const known = targetTypes.get(key);
         if (known) return known;
-        const { source, before, rules } = styleTarget(key);
+        const { source, before, growth, rules } = styleTarget(key);
         // VS Code scrolls to the cursor before the table is drawn with the letter that was just typed, so the letter needs its place in the cell at once. It gets that from the targets that grow with it.
         const { ClosedClosed, OpenClosed, OpenOpen } = vscode.DecorationRangeBehavior;
-        const growing: Record<string, vscode.DecorationRangeBehavior> = { cell: OpenOpen, marker: OpenOpen, piece: OpenClosed, text: OpenOpen };
-        const rangeBehavior = growing[key.split(' ')[0]] ?? ClosedClosed;
-        const type = getType(targetTypes, key, () => ({ rangeBehavior, ...(source !== undefined && injectCss(source)), ...(before !== undefined && { before: { contentText: '', ...injectCss(before) } }) }));
-        if (rules) targetRuleTypes.set(key, vscode.window.createTextEditorDecorationType(injectCss(rules(nameTarget(key), nameTarget))));
-        return type;
+        const rangeBehavior = growth === 'open' ? OpenOpen : growth === 'open-closed' ? OpenClosed : ClosedClosed;
+        const type = vscode.window.createTextEditorDecorationType({ rangeBehavior, ...(source !== undefined && injectCss(source)), ...(before !== undefined && { before: { contentText: '', ...injectCss(before) } }) });
+        const part: DecorationPart = before === undefined ? 'text' : 'before';
+        const deps = new Set<string>();
+        const entry = { type, part, deps };
+        targetTypes.set(key, entry);
+        if (rules) {
+            targetRuleTypes.set(key, createCssRule(rules(selectPart(type, part), (depKey) => {
+                deps.add(depKey);
+                return nameTarget(depKey);
+            })));
+        }
+        return entry;
     };
 
-    const nameTarget = (key: string) => selectPart(getTargetType(key), styleTarget(key).before === undefined ? 1 : 3);
+    const nameTarget = (key: string) => {
+        const { type, part } = getTargetEntry(key);
+        return selectPart(type, part);
+    };
 
     const getType = (types: Map<string, vscode.TextEditorDecorationType>, key: string, createOptions: (key: string) => vscode.DecorationRenderOptions) => {
         let type = types.get(key);
@@ -216,14 +231,26 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             from: Math.max(0, visibleRanges[0].start.line - margin),
             to: Math.min(document.lineCount - 1, visibleRanges.at(-1)!.end.line + margin),
         });
-        const [lines, targetLines] = [reach(MARGIN), reach(TARGET_MARGIN)];
+        const [lines, targetLines] = [reach(VIEWPORT_MARGIN), reach(TARGET_MARGIN)];
         const selections = editor === vscode.window.activeTextEditor
             ? editor.selections.map(({ anchor, active }) => ({ anchor: document.offsetAt(anchor), active: document.offsetAt(active) }))
             : [];
         const previous = drawn.get(editor);
         // An edit moves the text, so the places from before it say nothing.
         if ((!mouseTimer && !isMouseSelection) || settled.get(editor)?.version !== document.version) settled.set(editor, { version: document.version, selections });
-        applyDrawing(editor, lines, targetLines, drawMarkup(document, parseDocument(document), selections, settled.get(editor)!.selections, lines, targetLines, renderers, tableKeys.findSourceTables(editor), findFolds(editor), previous?.hasFormulas === Boolean(renderers.findFormulaRenderer) ? previous.columns : [], typingTimer && previous ? { view: reach(3), ...previous } : undefined));
+        applyDrawing(editor, lines, targetLines, drawMarkup({
+            document,
+            markups: parseDocument(document),
+            selections,
+            settled: settled.get(editor)!.selections,
+            lines,
+            targetLines,
+            renderers,
+            sourceTables: tableKeys.findSourceTables(editor),
+            folds: findFolds(editor),
+            columnsBefore: previous?.columns,
+            typing: typingTimer && previous ? { view: reach(3), ...previous } : undefined,
+        }));
     };
 
     // One keystroke sends a change and a cursor move, and this draws once for both.
@@ -241,7 +268,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
                 }
             }
             try {
-                imageZones.sync(vscode.window.visibleTextEditors, parseDocument, imageLocator.locate);
+                imageZones.sync(vscode.window.visibleTextEditors);
             } catch (error) {
                 reportError(error);
             }
@@ -256,15 +283,16 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             }
             // Prune unused table target types once typing settles so long multi-table sessions do not accumulate unbounded CSS rules.
             if (!typingTimer && targetTypes.size > 500) {
-                const keepTargets = new Set<string>(['text', 'marker 0', 'picture', 'last']);
+                const keepTargets = new Set<string>();
+                const markTarget = (key: string) => {
+                    if (keepTargets.has(key)) return;
+                    keepTargets.add(key);
+                    for (const dep of targetTypes.get(key)?.deps ?? []) markTarget(dep);
+                };
                 for (const editor of vscode.window.visibleTextEditors) {
-                    for (const key of drawn.get(editor)?.targetKeys ?? []) {
-                        keepTargets.add(key);
-                        const nextColumn = /^next (\d+)$/.exec(key);
-                        if (nextColumn) keepTargets.add(`cell ${Number(nextColumn[1]) - 1}`);
-                    }
+                    for (const key of drawn.get(editor)?.targetKeys ?? []) markTarget(key);
                 }
-                for (const [key, type] of targetTypes) {
+                for (const [key, { type }] of targetTypes) {
                     if (keepTargets.has(key)) continue;
                     type.dispose();
                     targetTypes.delete(key);
@@ -292,10 +320,16 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         imageZones.invalidate();
         scheduleDraw();
     });
-    const imageZones = createImageZones(reportError);
+    const imageZones = createImageZones({ parseDocument, locateImage: imageLocator.locate, onError: reportError });
     const renderers: Renderers = { locateImage: imageLocator.locate, hasImageZones: imageZones.isActiveForDocument };
     const tableKeys = registerTableKeys(parseDocument, () => Boolean(renderers.renderTable), scheduleDraw, reportError);
     const lastVisibleSpan = new WeakMap<vscode.TextEditor, number>();
+
+    const refreshZones = (editor?: vscode.TextEditor) => {
+        imageZones.invalidate();
+        scheduleDraw();
+        imageZones.scheduleRelayout(editor);
+    };
 
     // VS Code can break a line inside a long hidden address, and takes a click to the right of that line as a click at the break. The cursor goes in front of the address then, which is where the text that shows ends.
     const leaveHidden = (editor: vscode.TextEditor) => {
@@ -321,7 +355,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         if (!state || visibleRanges.length === 0) return;
         const isNearEdge = (lines: Span, margin: number) => (lines.from > 0 && visibleRanges[0].start.line - lines.from < margin / 2)
             || (lines.to < textEditor.document.lineCount - 1 && lines.to - visibleRanges.at(-1)!.end.line < margin / 2);
-        if (isNearEdge(state.lines, MARGIN) || isNearEdge(state.targetLines, TARGET_MARGIN) || JSON.stringify(findFolds(textEditor)) !== state.folds) scheduleDraw();
+        if (isNearEdge(state.lines, VIEWPORT_MARGIN) || isNearEdge(state.targetLines, TARGET_MARGIN) || JSON.stringify(findFolds(textEditor)) !== state.folds) scheduleDraw();
     };
 
     const loadFormulas = async () => {
@@ -396,7 +430,6 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         }),
         vscode.workspace.onDidOpenTextDocument(start),
         vscode.workspace.onDidCloseTextDocument(() => {
-            imageZones.invalidate();
             scheduleDraw();
         }),
         vscode.window.onDidChangeActiveTextEditor((editor) => {
@@ -406,15 +439,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         }),
         vscode.window.onDidChangeTextEditorOptions(({ textEditor }) => {
             if (textEditor.document.languageId !== 'markdown') return;
-            imageZones.invalidate();
-            scheduleDraw();
-            imageZones.scheduleRelayout(textEditor);
+            refreshZones(textEditor);
         }),
         vscode.window.onDidChangeWindowState(({ focused }) => {
             if (!focused) return;
-            imageZones.invalidate();
-            scheduleDraw();
-            imageZones.scheduleRelayout();
+            refreshZones();
         }),
         vscode.window.onDidChangeTextEditorSelection(({ textEditor, kind }) => {
             scheduleDraw();
@@ -456,9 +485,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             if (!isEditor && !isMarkdown && !isComments) return;
             // The types of the rows of a table know the height of a line.
             if (isEditor) forgetTypes(rowTypes);
-            imageZones.invalidate();
-            scheduleDraw();
-            imageZones.scheduleRelayout();
+            refreshZones();
         }),
     ];
     return new vscode.Disposable(() => {
@@ -469,32 +496,21 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         mouseTimer = undefined;
         clearTimeout(typingTimer);
         typingTimer = undefined;
+        const allTypeMaps = [markupTypes, sizedTypes, tokenTypes, backgroundTypes, rowTypes, targetRuleTypes, changingRuleTypes];
         vscode.Disposable.from(
             imageLocator,
             imageZones,
             ...listeners,
-            ...markupTypes.values(),
-            ...sizedTypes.values(),
-            ...tokenTypes.values(),
-            ...backgroundTypes.values(),
-            ...rowTypes.values(),
-            ...targetTypes.values(),
-            ...targetRuleTypes.values(),
+            ...allTypeMaps.flatMap((types) => [...types.values()]),
+            ...[...targetTypes.values()].map(({ type }) => type),
             rowStartType,
             rowEndType,
             columnButtonType,
             rowButtonType,
             ...ruleTypes,
-            ...changingRuleTypes.values(),
         ).dispose();
-        markupTypes.clear();
-        sizedTypes.clear();
-        tokenTypes.clear();
-        backgroundTypes.clear();
-        rowTypes.clear();
+        for (const types of allTypeMaps) types.clear();
         targetTypes.clear();
-        targetRuleTypes.clear();
-        changingRuleTypes.clear();
         ruleTypes.length = 0;
         highlighter?.dispose();
     });

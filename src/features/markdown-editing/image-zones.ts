@@ -1,15 +1,10 @@
 import * as vscode from 'vscode';
-import type { ImageSize, LocatedImage } from './images.ts';
+import { computeImageMaxWidth, type ImageSettings, type ImageSize, type LocatedImage, readImageSettings } from './images.ts';
 import type { Markup } from './markup.ts';
-import { createImageLineType, injectCss } from './styles.ts';
+import { createCssRule, injectOverlayCss, readEditorTypography, VIEWPORT_MARGIN } from './styles.ts';
 import { countColumns } from './table-layout.ts';
 
-interface ImageSettings {
-    // Maximum height in pixels; 0 means unlimited height fitted to editor width.
-    imageMaxHeight: number;
-    // Maximum width in pixels; 0 means fit available editor width without upscaling past natural width.
-    imageMaxWidth: number;
-}
+type LocateImage = (document: vscode.TextDocument, address: string, allowRemoteFetch?: boolean | (() => boolean)) => LocatedImage | undefined;
 
 interface ImageZoneTarget {
     line: number;
@@ -38,21 +33,8 @@ interface TrackedThread {
 
 const IMAGE_AUTHOR_PREFIX = 'ide-customizations-image:';
 const IMAGE_ZONE = `.zone-widget:has(.review-comment[aria-label^="${IMAGE_AUTHOR_PREFIX}"])`;
-const MAX_BACKGROUND_URIS = 20;
 // Kept across disable/enable cycles because Antigravity 1.107's ExtHostCommentController.dispose() re-disposes already-disposed threads and throws "Error: unknown thread".
 let sharedController: vscode.CommentController | undefined;
-
-export function readImageSettings(document?: vscode.TextDocument): ImageSettings {
-    const config = vscode.workspace.getConfiguration('ideCustomizations.markdownEditing', document);
-    return {
-        imageMaxHeight: parseNonNegativePixels(config.get<unknown>('imageMaxHeight', 600), 600),
-        imageMaxWidth: parseNonNegativePixels(config.get<unknown>('imageMaxWidth', 0), 0),
-    };
-}
-
-function parseNonNegativePixels(value: unknown, fallback: number): number {
-    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
-}
 
 // Inline CommentZoneWidgets require comments to be visible and not switched to floating widgets.
 export function canUseInlineCommentZones(commentsVisible: unknown, threadStyle: unknown, experimentalThreadStyle: unknown): boolean {
@@ -68,22 +50,6 @@ function isInlineCommentZonesEnabled(): boolean {
         comments.get<unknown>('thread.style'),
         comments.get<unknown>('thread.experimental.style'),
     );
-}
-
-// Computes the target CSS max-width in pixels for a known natural size without upscaling past natural dimensions.
-export function computeImageMaxWidth(size: ImageSize | undefined, { imageMaxHeight, imageMaxWidth }: ImageSettings): number | undefined {
-    if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height) || size.width <= 0 || size.height <= 0) return undefined;
-    let maxWidth = imageMaxWidth > 0 ? Math.min(size.width, imageMaxWidth) : size.width;
-    if (imageMaxHeight > 0) maxWidth = Math.min(maxWidth, Math.floor(imageMaxHeight * (size.width / size.height)));
-    return Math.max(1, Math.floor(maxWidth));
-}
-
-// Computes a readable hover preview width in pixels that honors configured limits without exceeding the natural image size.
-export function computeHoverWidth(size: ImageSize | undefined, settings: ImageSettings): number {
-    const maxWidth = computeImageMaxWidth(size, settings);
-    if (maxWidth !== undefined) return settings.imageMaxWidth > 0 ? maxWidth : Math.min(maxWidth, 600);
-    if (settings.imageMaxWidth > 0) return settings.imageMaxWidth;
-    return settings.imageMaxHeight > 0 ? Math.min(settings.imageMaxHeight, 600) : 600;
 }
 
 // Compensates for the hidden .head, arrow, and frame margins added inside CommentZoneWidget._refresh while keeping .body height strictly positive so threads never auto-collapse.
@@ -121,11 +87,8 @@ interface ReconciliationEntry {
 }
 
 interface ReconciliationPlan {
-    // Pairs of (existing index, target index) to reuse in place.
     reuse: { existingIndex: number; targetIndex: number; needsMove: boolean; needsCommentUpdate: boolean }[];
-    // Target indices that need a new CommentThread.
     create: number[];
-    // Existing indices to dispose.
     dispose: number[];
 }
 
@@ -209,25 +172,38 @@ export function selectTargetEditor<Editor extends Pick<vscode.TextEditor, 'docum
 ): Editor | undefined {
     const matches = editors.filter((candidate) => candidate.document.uri.toString() === uriKey && candidate.viewColumn !== undefined);
     if (matches.length === 0) return undefined;
-    const showsLine = (editor: Editor) => editor.visibleRanges.some(({ start, end }) => start.line <= line && line <= end.line);
+    const isLineVisible = (editor: Editor) => editor.visibleRanges.some(({ start, end }) => start.line <= line && line <= end.line);
     const activeMatch = activeEditor && matches.includes(activeEditor) ? activeEditor : undefined;
-    if (activeMatch && showsLine(activeMatch)) return activeMatch;
-    return matches.find(showsLine) ?? activeMatch ?? matches[0];
+    if (activeMatch && isLineVisible(activeMatch)) return activeMatch;
+    return matches.find(isLineVisible) ?? activeMatch ?? matches[0];
 }
 
 interface ImageZones {
     isActiveForDocument: (document: vscode.TextDocument) => boolean;
-    sync: (editors: readonly vscode.TextEditor[], parseDocument: (document: vscode.TextDocument) => Markup[], locateImage: (document: vscode.TextDocument, address: string) => LocatedImage | undefined) => void;
+    sync: (editors: readonly vscode.TextEditor[]) => void;
     invalidate: () => void;
     scheduleRelayout: (editor?: vscode.TextEditor) => void;
     dispose: () => void;
 }
 
-export function createImageZones(onError?: (error: unknown) => void): ImageZones {
+export function createImageZones({ parseDocument, locateImage, onError }: {
+    parseDocument: (document: vscode.TextDocument) => Markup[];
+    locateImage: LocateImage;
+    onError?: (error: unknown) => void;
+}): ImageZones {
     // No commentingRangeProvider so no '+' gutter buttons appear anywhere.
     const controller = sharedController ??= vscode.comments.createCommentController('ide-customizations-markdown-images', 'Markdown Images');
-    const imageLineType = createImageLineType();
-    const baseRuleType = vscode.window.createTextEditorDecorationType(injectCss(writeBaseChromeCss()));
+    // Hides the ZoneWidget arrow on image lines without touching other lines.
+    const imageLineType = vscode.window.createTextEditorDecorationType({
+        rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
+        isWholeLine: true,
+        ...injectOverlayCss('.view-overlays > div:has(> &) > [class*="arrow-decoration-"] { display: none !important; }'),
+    });
+    const baseRuleType = createCssRule(writeBaseChromeCss());
+    const clampLineEnd = (document: vscode.TextDocument, rawLine: number) => {
+        const line = Math.min(rawLine, document.lineCount - 1);
+        return new vscode.Position(line, document.lineAt(line).text.length);
+    };
     const focusCommand = vscode.commands.registerCommand('ideCustomizations.markdownImage.focus', async (thread?: vscode.CommentThread) => {
         if (isDisposed || !thread?.uri) return;
         try {
@@ -235,17 +211,14 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
             const rawLine = Math.max(0, thread.range?.start.line ?? 0);
             const editor = selectTargetEditor(vscode.window.visibleTextEditors, vscode.window.activeTextEditor, uriKey, rawLine);
             if (!editor || editor.document.isClosed || editor.document.lineCount <= 0) return;
-            const line = Math.min(rawLine, editor.document.lineCount - 1);
-            const endCharacter = editor.document.lineAt(line).text.length;
-            const position = new vscode.Position(line, endCharacter);
+            const position = clampLineEnd(editor.document, rawLine);
             const shown = await vscode.window.showTextDocument(editor.document, {
                 viewColumn: editor.viewColumn,
                 preserveFocus: false,
                 selection: new vscode.Range(position, position),
             });
             if (isDisposed || shown.document.isClosed || shown.document.lineCount <= 0) return;
-            const clampedLine = Math.min(rawLine, shown.document.lineCount - 1);
-            const clampedPosition = new vscode.Position(clampedLine, shown.document.lineAt(clampedLine).text.length);
+            const clampedPosition = clampLineEnd(shown.document, rawLine);
             shown.selection = new vscode.Selection(clampedPosition, clampedPosition);
         } catch (error) {
             if (!isDisposed) onError?.(error);
@@ -278,44 +251,36 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
         entry.thread.dispose();
     };
 
-    const findBlockedDiffUris = (editors: readonly vscode.TextEditor[]): Set<string> => {
-        const blocked = new Set<string>();
+    const collectEligibleEditors = (editors: readonly vscode.TextEditor[]) => {
+        const blockedDiffUris = new Set<string>();
         for (const editor of editors) {
-            if (editor.viewColumn === undefined) blocked.add(editor.document.uri.toString());
+            if (editor.viewColumn === undefined) blockedDiffUris.add(editor.document.uri.toString());
         }
-        return blocked;
-    };
-
-    const findOpenMarkdownUris = (): Set<string> => {
-        const openUris = new Set<string>();
-        for (const document of vscode.workspace.textDocuments ?? []) {
-            if (!document.isClosed && document.languageId === 'markdown') openUris.add(document.uri.toString());
+        // Deduplicate by URI (multiple normal splits of one file share one set of CommentThreads on that URI).
+        const editorsByUri = new Map<string, vscode.TextEditor[]>();
+        const ineligible: vscode.TextEditor[] = [];
+        for (const editor of editors) {
+            const uriKey = editor.document.uri.toString();
+            if (editor.document.languageId !== 'markdown' || editor.viewColumn === undefined || editor.visibleRanges.length === 0 || blockedDiffUris.has(uriKey)) {
+                ineligible.push(editor);
+                continue;
+            }
+            const list = editorsByUri.get(uriKey);
+            if (list) list.push(editor);
+            else editorsByUri.set(uriKey, [editor]);
         }
-        return openUris;
+        return { blockedDiffUris, editorsByUri, ineligible };
     };
 
     const isActiveForDocument = (document: vscode.TextDocument): boolean => {
         if (isDisposed || document.languageId !== 'markdown' || !isInlineCommentZonesEnabled()) return false;
-        const uriKey = document.uri.toString();
-        let hasNormalEditor = false;
-        for (const editor of vscode.window.visibleTextEditors) {
-            if (editor.document.uri.toString() !== uriKey) continue;
-            if (editor.viewColumn === undefined) return false;
-            if (editor.visibleRanges.length > 0) hasNormalEditor = true;
-        }
-        return hasNormalEditor;
+        return collectEligibleEditors(vscode.window.visibleTextEditors).editorsByUri.has(document.uri.toString());
     };
 
-    const clearImageLines = (editor: vscode.TextEditor) => {
-        if (decoratedLines.get(editor) === '') return;
-        decoratedLines.set(editor, '');
-        editor.setDecorations(imageLineType, []);
-    };
-
-    const applyImageLines = (editor: vscode.TextEditor, lines: number[]) => {
-        const key = lines.join(',');
-        if (decoratedLines.get(editor) === key) return;
-        decoratedLines.set(editor, key);
+    const setImageLines = (editor: vscode.TextEditor, lines: number[]) => {
+        const lineKey = lines.join(',');
+        if (decoratedLines.get(editor) === lineKey) return;
+        decoratedLines.set(editor, lineKey);
         editor.setDecorations(imageLineType, lines.map((line) => ({ range: new vscode.Range(line, 0, line, 0) })));
     };
 
@@ -380,38 +345,26 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
         lastSyncSignature = '';
     };
 
-    const sync = (editors: readonly vscode.TextEditor[], parseDocument: (document: vscode.TextDocument) => Markup[], locateImage: (document: vscode.TextDocument, address: string) => LocatedImage | undefined) => {
+    const sync = (editors: readonly vscode.TextEditor[]) => {
         if (isDisposed) return;
         const enabled = isInlineCommentZonesEnabled();
-        const openMarkdownUris = findOpenMarkdownUris();
+        const openMarkdownUris = new Set<string>();
+        for (const document of vscode.workspace.textDocuments ?? []) {
+            if (!document.isClosed && document.languageId === 'markdown') openMarkdownUris.add(document.uri.toString());
+        }
         const signature = buildSyncSignature(editors, enabled, openMarkdownUris);
         if (signature === lastSyncSignature) return;
 
         if (!enabled) {
             for (const uriKey of [...threadsByUri.keys()]) disposeUriThreads(uriKey);
-            for (const editor of editors) clearImageLines(editor);
+            for (const editor of editors) setImageLines(editor, []);
             pruneUnusedCss(new Set(), new Set());
             lastSyncSignature = signature;
             return;
         }
 
-        const blockedDiffUris = findBlockedDiffUris(editors);
-        // Deduplicate by URI (multiple normal splits of one file share one set of CommentThreads on that URI).
-        const editorsByUri = new Map<string, vscode.TextEditor[]>();
-        for (const editor of editors) {
-            if (editor.document.languageId !== 'markdown' || editor.viewColumn === undefined || editor.visibleRanges.length === 0) {
-                clearImageLines(editor);
-                continue;
-            }
-            const uriKey = editor.document.uri.toString();
-            if (blockedDiffUris.has(uriKey)) {
-                clearImageLines(editor);
-                continue;
-            }
-            const list = editorsByUri.get(uriKey);
-            if (list) list.push(editor);
-            else editorsByUri.set(uriKey, [editor]);
-        }
+        const { blockedDiffUris, editorsByUri, ineligible } = collectEligibleEditors(editors);
+        for (const editor of ineligible) setImageLines(editor, []);
 
         const targetsByUri = new Map<string, ImageZoneTarget[]>();
         const activeImageKeys = new Set<string>();
@@ -425,18 +378,14 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
             for (const target of targets) {
                 activeImageKeys.add(target.imageKey);
                 // Inject per-image sizing CSS BEFORE creating or updating the CommentThread so show() measures the final dimensions on frame 0.
-                if (!imageCssTypes.has(target.imageKey)) {
-                    imageCssTypes.set(target.imageKey, vscode.window.createTextEditorDecorationType(injectCss(writePerImageCss(target))));
-                }
+                if (!imageCssTypes.has(target.imageKey)) imageCssTypes.set(target.imageKey, createCssRule(writePerImageCss(target)));
             }
-            if (targets.length > 0 && !uriGutterTypes.has(uriKey)) {
-                uriGutterTypes.set(uriKey, vscode.window.createTextEditorDecorationType(injectCss(writeUriGutterCss(uriKey))));
-            }
+            if (targets.length > 0 && !uriGutterTypes.has(uriKey)) uriGutterTypes.set(uriKey, createCssRule(writeUriGutterCss(uriKey)));
             const lines = targets.map(({ line }) => line);
-            for (const editor of uriEditors) applyImageLines(editor, lines);
+            for (const editor of uriEditors) setImageLines(editor, lines);
         }
 
-        // Dispose threads for URIs that closed, changed language, or opened in a diff editor; retain still-open background Markdown tabs up to MAX_BACKGROUND_URIS to avoid thread churn on tab switches.
+        // Dispose threads for URIs that closed, changed language, or opened in a diff editor; retain still-open background Markdown tabs up to 20 to avoid thread churn on tab switches.
         for (const uriKey of [...threadsByUri.keys()]) {
             if (targetsByUri.has(uriKey)) continue;
             if (!openMarkdownUris.has(uriKey) || blockedDiffUris.has(uriKey)) disposeUriThreads(uriKey);
@@ -503,9 +452,9 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
             threadsByUri.set(uriKey, next);
         }
 
-        // Evict oldest retained background tabs past MAX_BACKGROUND_URIS and preserve CSS for remaining background tabs.
+        // Evict oldest retained background tabs past 20 and preserve CSS for remaining background tabs.
         const backgroundUris = [...threadsByUri.keys()].filter((uriKey) => !targetsByUri.has(uriKey));
-        while (backgroundUris.length > MAX_BACKGROUND_URIS) {
+        while (backgroundUris.length > 20) {
             disposeUriThreads(backgroundUris.shift()!);
         }
         for (const uriKey of backgroundUris) {
@@ -519,17 +468,17 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
         lastSyncSignature = signature;
     };
 
+    const pruneTypeMap = (types: Map<string, vscode.TextEditorDecorationType>, activeKeys: Set<string>) => {
+        for (const [key, type] of types) {
+            if (activeKeys.has(key)) continue;
+            type.dispose();
+            types.delete(key);
+        }
+    };
+
     const pruneUnusedCss = (activeImageKeys: Set<string>, activeUriKeys: Set<string>) => {
-        for (const [key, type] of imageCssTypes) {
-            if (activeImageKeys.has(key)) continue;
-            type.dispose();
-            imageCssTypes.delete(key);
-        }
-        for (const [uriKey, type] of uriGutterTypes) {
-            if (activeUriKeys.has(uriKey)) continue;
-            type.dispose();
-            uriGutterTypes.delete(uriKey);
-        }
+        pruneTypeMap(imageCssTypes, activeImageKeys);
+        pruneTypeMap(uriGutterTypes, activeUriKeys);
     };
 
     const scheduleRelayout = (editor?: vscode.TextEditor) => {
@@ -547,14 +496,8 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
             pendingRelayout = undefined;
             if (isDisposed || !targets) return;
             const visibleUris = new Set(vscode.window.visibleTextEditors.map((candidate) => candidate.document.uri.toString()));
-            if (targets === 'all') {
-                for (const [uriKey, entries] of threadsByUri) {
-                    if (!visibleUris.has(uriKey)) continue;
-                    for (const entry of entries) nudgeEntry(entry);
-                }
-                return;
-            }
-            for (const uriKey of targets) {
+            const uriKeys = targets === 'all' ? threadsByUri.keys() : targets;
+            for (const uriKey of uriKeys) {
                 if (!visibleUris.has(uriKey)) continue;
                 for (const entry of threadsByUri.get(uriKey) ?? []) nudgeEntry(entry);
             }
@@ -578,36 +521,31 @@ export function createImageZones(onError?: (error: unknown) => void): ImageZones
     return { isActiveForDocument, sync, invalidate, scheduleRelayout, dispose };
 }
 
-function collectImageTargets(document: vscode.TextDocument, editors: readonly vscode.TextEditor[], markups: Markup[], locateImage: (document: vscode.TextDocument, address: string) => LocatedImage | undefined, existing?: readonly TrackedThread[]): ImageZoneTarget[] {
-    const editorConfig = vscode.workspace.getConfiguration('editor', document);
-    const fontSize = readClampedTypography(editorConfig.get<unknown>('fontSize', 12), 12, 6, 128);
-    const rawLineSetting = editorConfig.get<unknown>('lineHeight', 0);
-    const lineSetting = typeof rawLineSetting === 'number' && Number.isFinite(rawLineSetting) && rawLineSetting >= 0 ? rawLineSetting : 0;
-    const automatic = process.platform === 'darwin' ? 1.5 : 1.35;
-    const rawLineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting);
-    const lineHeight = Math.min(256, Math.max(8, Number.isFinite(rawLineHeight) ? rawLineHeight : Math.round(automatic * fontSize)));
-    const tabSize = readClampedTypography(editorConfig.get<unknown>('tabSize', 4), 4, 1, 32, true);
-    const settings = readImageSettings(document);
+function collectImageTargets(document: vscode.TextDocument, editors: readonly vscode.TextEditor[], markups: Markup[], locateImage: LocateImage, existing?: readonly TrackedThread[]): ImageZoneTarget[] {
+    const { fontSize, lineHeight, tabSize } = readEditorTypography(document);
+    const settings = readImageSettings();
     const compensation = computeZoneCompensation(lineHeight);
     const trackedAddresses = new Set(existing?.map(({ address }) => address));
-
-    const isNearView = (line: number): boolean => editors.some(({ visibleRanges }) => visibleRanges.some(({ start, end }) => line >= start.line - 300 && line <= end.line + 300));
 
     const targets: ImageZoneTarget[] = [];
     for (const markup of markups) {
         if (markup.kind !== 'imageBlock' || !markup.address) continue;
+        const address = markup.address;
         const pos = document.positionAt(markup.from);
         const line = pos.line;
         // Defer fetching remote https images far from the viewport until their area is drawn, while keeping already-tracked ones stable.
-        if (/^https:/i.test(markup.address) && !isNearView(line) && !trackedAddresses.has(markup.address)) continue;
-        const image = locateImage(document, markup.address);
+        const image = locateImage(
+            document,
+            address,
+            () => trackedAddresses.has(address) || editors.some(({ visibleRanges }) => visibleRanges.some(({ start, end }) => line >= start.line - VIEWPORT_MARGIN && line <= end.line + VIEWPORT_MARGIN)),
+        );
         if (!image) continue;
         const indent = computeImageIndent(document.lineAt(line).text.slice(0, pos.character), tabSize);
         const imageKey = buildImageKey(image.size, settings, indent, fontSize, compensation, image.revision);
         targets.push({
             line,
             indent,
-            address: markup.address,
+            address,
             iconUri: image.iconUri,
             iconUriString: image.iconUri.toString(),
             imageKey,
@@ -618,13 +556,6 @@ function collectImageTargets(document: vscode.TextDocument, editors: readonly vs
         });
     }
     return targets;
-}
-
-function readClampedTypography(value: unknown, fallback: number, min: number, max: number, floor = false): number {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-    const normalized = floor ? Math.floor(value) : value;
-    if (min > 0 ? normalized <= 0 : normalized < 0) return fallback;
-    return Math.min(max, Math.max(min, normalized));
 }
 
 function writeBaseChromeCss(): string {

@@ -119,6 +119,12 @@ const vscodeMock = {
             this.id = id;
         }
     },
+    MarkdownString: class {
+        value: string;
+        constructor(value = '') {
+            this.value = value;
+        }
+    },
     DecorationRangeBehavior: { ClosedClosed: 1, OpenClosed: 2, ClosedOpen: 3, OpenOpen: 0 },
     CommentMode: { Editing: 0, Preview: 1 },
     CommentThreadCollapsibleState: { Collapsed: 0, Expanded: 1 },
@@ -205,7 +211,8 @@ const vscodeMock = {
         get textDocuments() {
             return openTextDocuments;
         },
-        getConfiguration(section?: string) {
+        getConfiguration(section?: string, scope?: unknown) {
+            if (section === 'ideCustomizations.markdownEditing') assert.equal(scope, undefined, 'window-scoped markdownEditing settings must not be queried with a resource scope');
             const sectionValues = configStore.get(section ?? '') ?? {};
             return {
                 get<T>(key: string, defaultValue?: T): T {
@@ -238,21 +245,18 @@ registerHooks({
     },
 });
 
-const { createImageLocator, readImageSize, stripLocalQueryAndFragment } = await import('../src/features/markdown-editing/images.ts');
+const { computeHoverWidth, computeImageMaxWidth, createImageLocator, readImageSettings, readImageSize, stripLocalQueryAndFragment } = await import('../src/features/markdown-editing/images.ts');
 const {
     buildImageKey,
     canUseInlineCommentZones,
-    computeHoverWidth,
     computeImageIndent,
-    computeImageMaxWidth,
     computeZoneCompensation,
     createImageZones,
     planThreadReconciliation,
     selectTargetEditor,
 } = await import('../src/features/markdown-editing/image-zones.ts');
-const { locateTokens, measureBlankSpace } = await import('../src/features/markdown-editing/draw.ts');
+const { drawMarkup, measureBlankSpace } = await import('../src/features/markdown-editing/draw.ts');
 const { collectMarkup } = await import('../src/features/markdown-editing/markup.ts');
-const { countColumns } = await import('../src/features/markdown-editing/table-layout.ts');
 
 function makePng(width: number, height: number, totalBytes = 24): Buffer {
     const buf = Buffer.alloc(Math.max(24, totalBytes));
@@ -441,6 +445,15 @@ test('createImageLocator reads head-only local files, bumps revision on edit, ev
             assert.equal(foundCalls, callsBeforeEmptyRemote);
             assert.equal(locator.locate(doc, 'https://example.com/empty.png'), undefined);
 
+            // allowRemoteFetch=false or lazy callback returning false skips network fetch for uncached https URLs.
+            let deferredFetches = 0;
+            globalThis.fetch = (async () => {
+                deferredFetches++;
+                return new Response(new Uint8Array(makePng(10, 10)), { status: 200, headers: { 'content-type': 'image/png' } });
+            }) as typeof fetch;
+            assert.equal(locator.locate(doc, 'https://example.com/offscreen.png', () => false), undefined);
+            assert.equal(deferredFetches, 0);
+
             // 500-entry LRU bound: cache 505 distinct remote URLs (touching url-0 so it stays hot while url-1 is evicted).
             const pngBytes = makePng(100, 50);
             globalThis.fetch = (async () => new Response(new Uint8Array(pngBytes), { status: 200, headers: { 'content-type': 'image/png' } })) as typeof fetch;
@@ -499,7 +512,7 @@ test('computeImageMaxWidth scales wide, tall, tiny, capped, and unlimited images
     assert.equal(computeImageMaxWidth({ width: 0, height: 100 }, { imageMaxHeight: 600, imageMaxWidth: 0 }), undefined);
 });
 
-test('computeHoverWidth, computeZoneCompensation, computeImageIndent, countColumns, and buildImageKey', () => {
+test('computeHoverWidth, computeZoneCompensation, computeImageIndent, and buildImageKey', () => {
     assert.equal(computeHoverWidth({ width: 1200, height: 800 }, { imageMaxHeight: 600, imageMaxWidth: 0 }), 600);
     assert.equal(computeHoverWidth({ width: 200, height: 100 }, { imageMaxHeight: 600, imageMaxWidth: 0 }), 200);
     assert.equal(computeHoverWidth({ width: 1200, height: 800 }, { imageMaxHeight: 600, imageMaxWidth: 750 }), 750);
@@ -512,8 +525,6 @@ test('computeHoverWidth, computeZoneCompensation, computeImageIndent, countColum
     assert.equal(computeImageIndent('  - [x] ', 4), 4);
     assert.equal(computeImageIndent('1. ', 4), 3);
     assert.equal(computeImageIndent('1. [ ] ', 4), 5);
-    assert.equal(countColumns('\tab', 0), 6);
-    assert.equal(countColumns('\tab', Number.NaN), 6);
     assert.match(buildImageKey({ width: 800, height: 600 }, { imageMaxHeight: 600, imageMaxWidth: 0 }, 2, 12, 35), /^[a-z0-9-]+$/);
     assert.match(buildImageKey(undefined, { imageMaxHeight: 600, imageMaxWidth: 0 }, 0, 12, 35, 2), /^[a-z0-9-]+$/);
 });
@@ -541,33 +552,59 @@ test('measureBlankSpace prevents fallback overlap between adjacent images across
 
     const docAsym = makeDoc(['### Heading', '![a](a.png)', '', '', '', 'Paragraph']);
     assert.deepEqual(measureBlankSpace(1, docAsym), { above: 0, below: 3 });
+
+    // Task-list images split shared blank space cleanly and out-of-range lines return zero.
+    const docTaskImages = makeDoc(['- [ ] ![a](a.png)', '', '- [ ] ![b](b.png)']);
+    assert.equal(measureBlankSpace(0, docTaskImages).below, 0.5);
+    assert.equal(measureBlankSpace(2, docTaskImages).above, 0.5);
+    assert.deepEqual(measureBlankSpace(-1, docAsym), { above: 0, below: 0 });
+    assert.deepEqual(measureBlankSpace(docAsym.lineCount, docAsym), { above: 0, below: 0 });
 });
 
-test('locateTokens splits multi-piece tokens across blockquote and list prefixes without crashing', () => {
-    const text = '> ```c\n> /* one\n> two */\n> ```';
-    const piece1From = text.indexOf('/* one\n');
-    const piece1To = piece1From + '/* one\n'.length;
-    const piece2From = text.indexOf('two */');
-    const piece2To = piece2From + 'two */'.length;
-    const block = {
-        language: 'c',
-        pieces: [
-            { from: piece1From, to: piece1To },
-            { from: piece2From, to: piece2To },
-        ],
-    };
-    const tokens = [...locateTokens(text, block, (code) => [
-        // Single comment token spanning across both pieces plus an out-of-range tail token.
-        { from: 0, to: code.length, color: '#7f848e', isItalic: true, isBold: false },
-        { from: code.length + 5, to: code.length + 10, color: '#ffffff', isItalic: false, isBold: false },
-    ])];
-    assert.equal(tokens.length, 2);
-    assert.equal(text.slice(tokens[0].from, tokens[0].to), '/* one\n');
-    assert.equal(text.slice(tokens[1].from, tokens[1].to), 'two */');
-    // Neither span may include the '> ' blockquote prefix.
-    assert.ok(!text.slice(tokens[0].from, tokens[0].to).includes('>'));
-    assert.ok(!text.slice(tokens[1].from, tokens[1].to).includes('>'));
-    assert.deepEqual([...locateTokens(text, { language: 'c', pieces: [] }, () => [{ from: 0, to: 2, color: '#fff', isItalic: false, isBold: false }])], []);
+test('readImageSettings clamps oversized pixel limits and preserves zero', () => {
+    configStore.clear();
+    configStore.set('ideCustomizations.markdownEditing', { imageMaxHeight: 1e300, imageMaxWidth: 1e300 });
+    assert.deepEqual(readImageSettings(), { imageMaxHeight: 100_000, imageMaxWidth: 100_000 });
+    configStore.set('ideCustomizations.markdownEditing', { imageMaxHeight: 0, imageMaxWidth: 0 });
+    assert.deepEqual(readImageSettings(), { imageMaxHeight: 0, imageMaxWidth: 0 });
+    configStore.set('ideCustomizations.markdownEditing', { imageMaxHeight: -10, imageMaxWidth: Number.NaN });
+    assert.deepEqual(readImageSettings(), { imageMaxHeight: 600, imageMaxWidth: 0 });
+});
+
+test('fallback image mode honors imageMaxWidth for known-size and unknown-size images', () => {
+    configStore.clear();
+    configStore.set('editor', { fontSize: 12, lineHeight: 18, tabSize: 4, wordWrap: 'on' });
+    configStore.set('ideCustomizations.markdownEditing', { imageMaxHeight: 600, imageMaxWidth: 120 });
+
+    const text = '\n\n\n\n\n\n![known](known.png)\n\n\n\n\n\n![unknown](unknown.png)\n\n\n\n\n\n';
+    const editor = createMockEditor(MockUri.file('/notes/fallback.md'), text);
+    const knownUri = MockUri.file('/notes/known.png');
+    const unknownUri = MockUri.file('/notes/unknown.png');
+    const lines = { from: 0, to: editor.document.lineCount - 1 };
+    const drawing = drawMarkup({
+        document: editor.document as never,
+        markups: collectMarkup(text),
+        selections: [],
+        settled: [],
+        lines,
+        targetLines: lines,
+        renderers: {
+            hasImageZones: () => false,
+            locateImage: (_doc, address) => (address === 'known.png'
+                ? { uri: knownUri.toString(), cssAddress: knownUri.toString(), iconUri: knownUri as unknown as never, size: { width: 400, height: 200 }, revision: 0 }
+                : { uri: unknownUri.toString(), cssAddress: unknownUri.toString(), iconUri: unknownUri as unknown as never, size: undefined, revision: 0 }),
+        },
+    });
+
+    const rendered = (drawing.markup.get('imageBlock') ?? [])
+        .map((option) => option.renderOptions?.before?.textDecoration ?? '')
+        .filter(Boolean);
+    assert.equal(rendered.length, 2);
+    // Known 400x200 image capped at 120px width -> 60px height = 5em tall, 10em wide at 12px fontSize.
+    assert.match(rendered[0], /width: 10em; height: 5em;/);
+    // Unknown-size image width is capped at 120px / 12px = 10em, and overlay rules carry max-width: 120px.
+    assert.match(rendered[1], /width: 10em;/);
+    assert.ok([...drawing.backgrounds.keys()].some((css) => css.includes('max-width: 120px !important;')));
 });
 
 test('canUseInlineCommentZones detects disabled or floating comment settings', () => {
@@ -668,7 +705,11 @@ function createMockEditor(uri: MockUri, text: string, options: { languageId?: st
         isClosed: options.isClosed ?? false,
         lineCount: lines.length,
         getText: () => text,
-        lineAt: (line: number) => ({ text: lines[line] }),
+        lineAt: (line: number) => ({
+            text: lines[line],
+            range: new MockRange(line, 0, line, lines[line].length),
+        }),
+        offsetAt: (position: { line: number; character: number }) => offsets[position.line] + position.character,
         positionAt: (pos: number) => {
             let line = 0;
             while (line + 1 < offsets.length && offsets[line + 1] <= pos) line++;
@@ -724,14 +765,17 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
     openTextDocuments.length = 0;
     showTextDocumentImpl = undefined;
 
-    const zones = createImageZones();
+    const imgUri = MockUri.file('/notes/tall.png');
+    const locateImage = (_doc: unknown, address: string) => (address === 'tall.png'
+        ? { uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 10, height: 10000 }, revision: 0 }
+        : undefined);
+    const zones = createImageZones({ parseDocument: (doc) => collectMarkup(doc.getText()), locateImage });
     try {
         assert.equal(createdControllers.length, 1);
         assert.equal(createdControllers[0].id, 'ide-customizations-markdown-images');
         assert.equal(createdControllers[0].commentingRangeProvider, undefined);
 
         const docUri = MockUri.file('/notes/demo.md');
-        const imgUri = MockUri.file('/notes/tall.png');
         const hiddenRangesEditor = createMockEditor(docUri, '![tall](tall.png)', { emptyVisibleRanges: true });
         visibleTextEditors.push(hiddenRangesEditor);
         openTextDocuments.push(hiddenRangesEditor.document);
@@ -741,12 +785,8 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         visibleTextEditors[0] = editor;
         openTextDocuments[0] = editor.document;
 
-        const locateImage = (_doc: unknown, address: string) => (address === 'tall.png'
-            ? { uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 10, height: 10000 } }
-            : undefined);
-
         assert.equal(zones.isActiveForDocument(editor.document as never), true);
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
 
         const cssIndex = events.findIndex((entry) => entry.startsWith('css:'));
         const createIndex = events.indexOf('thread:create:2');
@@ -800,7 +840,7 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         const editorB = createMockEditor(docUriB, '![tall](tall.png)', { version: 1, viewColumn: 2 });
         visibleTextEditors.push(editorB);
         openTextDocuments.push(editorB.document);
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         const threadB = createdControllers[0].threads[1];
         const commentB = threadB.comments[0] as { label?: string };
         zones.scheduleRelayout();
@@ -815,18 +855,18 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         const diffEditor = createMockEditor(docUri, 'Intro\n\n![tall](tall.png)\n\nOutro', { viewColumn: undefined });
         visibleTextEditors.push(diffEditor);
         assert.equal(zones.isActiveForDocument(editor.document as never), false);
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         assert.equal(thread.disposed, true);
 
         // Closing the diff editor restores the zone; disabling comments.visible tears it back down.
         visibleTextEditors.pop();
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         const restored = createdControllers[0].threads.at(-1)!;
         assert.equal(restored.disposed, false);
 
         configStore.set('comments', { visible: false });
         assert.equal(zones.isActiveForDocument(editor.document as never), false);
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         assert.equal(restored.disposed, true);
 
         configStore.set('comments', { visible: true, 'thread.style': 'floating' });
@@ -836,14 +876,14 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
 
         // Re-enable, test moving line in place, config change updating key in place, and language switch cleanup.
         configStore.set('comments', { visible: true });
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         const liveThread = createdControllers[0].threads.at(-1)!;
         const threadCountBeforeMove = createdControllers[0].threads.length;
 
         const movedEditor = createMockEditor(docUri, 'Intro\nLine 2\nLine 3\n\n![tall](tall.png)\n\nOutro', { version: 2 });
         visibleTextEditors[0] = movedEditor;
         openTextDocuments[0] = movedEditor.document;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         assert.equal(createdControllers[0].threads.length, threadCountBeforeMove);
         assert.equal(liveThread.disposed, false);
         assert.equal(liveThread.range.start.line, 4);
@@ -851,7 +891,7 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         const keyBefore = (liveThread.comments[0] as { author: { name: string } }).author.name;
         configStore.set('ideCustomizations.markdownEditing', { imageMaxHeight: 300, imageMaxWidth: 0 });
         zones.invalidate();
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         const keyAfter = (liveThread.comments[0] as { author: { name: string } }).author.name;
         assert.notEqual(keyBefore, keyAfter);
         assert.equal(liveThread.disposed, false);
@@ -859,7 +899,7 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         const plainEditor = createMockEditor(docUri, 'Intro\n\n![tall](tall.png)', { languageId: 'plaintext', version: 3 });
         visibleTextEditors[0] = plainEditor;
         openTextDocuments[0] = plainEditor.document;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateImage);
+        zones.sync(visibleTextEditors as never);
         assert.equal(liveThread.disposed, true);
     } finally {
         zones.dispose();
@@ -875,14 +915,13 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
     }
 
     const docUri = MockUri.file('/notes/toggle.md');
-    const imgUri = MockUri.file('/notes/tall.png');
     const toggleEditor = createMockEditor(docUri, '![tall](tall.png)', { version: 1 });
     visibleTextEditors.push(toggleEditor);
     openTextDocuments.push(toggleEditor.document);
-    const locateToggle = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 400, height: 200 } });
-    const zones2 = createImageZones();
+    const locateToggle = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 400, height: 200 }, revision: 0 });
+    const zones2 = createImageZones({ parseDocument: (doc) => collectMarkup(doc.getText()), locateImage: locateToggle });
     try {
-        zones2.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateToggle);
+        zones2.sync(visibleTextEditors as never);
         assert.equal(createdControllers.length, 1);
     } finally {
         zones2.dispose();
@@ -906,12 +945,17 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
     showTextDocumentImpl = undefined;
 
     const reportedErrors: unknown[] = [];
-    const zones = createImageZones((error) => reportedErrors.push(error));
+    const imgUri = MockUri.file('/notes/pic.png');
+    const locateKnown = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 400, height: 200 }, revision: 0 });
+    const locateUnknown = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: undefined, revision: 0 });
+    let currentLocate: () => { uri: string; cssAddress: string; iconUri: never; size: { width: number; height: number } | undefined; revision: number } = locateKnown;
+    const zones = createImageZones({
+        parseDocument: (doc) => collectMarkup(doc.getText()),
+        locateImage: () => currentLocate(),
+        onError: (error) => reportedErrors.push(error),
+    });
     const controller = createdControllers[0];
     const startThreadCount = controller.threads.length;
-    const imgUri = MockUri.file('/notes/pic.png');
-    const locateKnown = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 400, height: 200 } });
-    const locateUnknown = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: undefined });
 
     try {
         // Tab A becomes visible -> creates thread with clamped valid typography key (tabSize 0 falls back to 4).
@@ -919,7 +963,7 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
         const editorB = createMockEditor(MockUri.file('/notes/tab-b.md'), '![pic](pic.png)');
         openTextDocuments.push(editorA.document, editorB.document);
         visibleTextEditors.push(editorA);
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         const threadA = controller.threads[startThreadCount];
         assert.equal(threadA.disposed, false);
         const keyA = (threadA.comments[0] as { author: { name: string } }).author.name;
@@ -928,11 +972,11 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
 
         // Switch from Tab A to Tab B (Tab A remains open in background) -> Tab A thread stays alive, switching back creates 0 new threads.
         visibleTextEditors[0] = editorB;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         assert.equal(threadA.disposed, false);
         const countAfterSwitchToB = controller.threads.length;
         visibleTextEditors[0] = editorA;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         assert.equal(controller.threads.length, countAfterSwitchToB);
         assert.equal(threadA.disposed, false);
 
@@ -940,32 +984,32 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
         const threadB = controller.threads[startThreadCount + 1];
         assert.equal(threadB.disposed, false);
         editorB.document.isClosed = true;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         assert.equal(threadB.disposed, true);
 
         // Language change on a background tab also disposes its thread cleanly.
         const editorC = createMockEditor(MockUri.file('/notes/tab-c.md'), '![pic](pic.png)');
         openTextDocuments.push(editorC.document);
         visibleTextEditors[0] = editorC;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         const threadC = controller.threads.at(-1)!;
         visibleTextEditors[0] = editorA;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         assert.equal(threadC.disposed, false);
         editorC.document.languageId = 'plaintext';
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         assert.equal(threadC.disposed, true);
 
         // Opening a retained background tab in a diff editor disposes its thread.
         const editorD = createMockEditor(MockUri.file('/notes/tab-d.md'), '![pic](pic.png)');
         openTextDocuments.push(editorD.document);
         visibleTextEditors[0] = editorD;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         const threadD = controller.threads.at(-1)!;
         const diffD = createMockEditor(editorD.document.uri, '![pic](pic.png)', { viewColumn: undefined });
         visibleTextEditors[0] = editorA;
         visibleTextEditors.push(diffD);
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+        zones.sync(visibleTextEditors as never);
         assert.equal(threadD.disposed, true);
         visibleTextEditors.pop();
 
@@ -977,7 +1021,7 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
             bgEditors.push(ed);
             openTextDocuments.push(ed.document);
             visibleTextEditors[0] = ed;
-            zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateKnown);
+            zones.sync(visibleTextEditors as never);
             bgThreads.push(controller.threads.at(-1)!);
         }
         // Tab A was oldest background (before bg-0..bg-20); Tab A and bg-0 must be evicted once 21 background tabs exist.
@@ -999,7 +1043,8 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
         const unknownEditor = createMockEditor(MockUri.file('/notes/unknown.md'), '![pic](pic.png)');
         openTextDocuments.push(unknownEditor.document);
         visibleTextEditors[0] = unknownEditor;
-        zones.sync(visibleTextEditors as never, (doc) => collectMarkup(doc.getText()), locateUnknown);
+        currentLocate = locateUnknown;
+        zones.sync(visibleTextEditors as never);
         const unknownThread = controller.threads.at(-1)!;
         const unknownComment = unknownThread.comments[0] as { label?: string };
         zones.dispose();

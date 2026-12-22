@@ -1,28 +1,24 @@
 import * as vscode from 'vscode';
-import type { Formula, FormulaRenderer } from './formula.ts';
+import type { FormulaRenderer } from './formula.ts';
 import type { CodeToken } from './highlighter.ts';
-import { computeHoverWidth, readImageSettings } from './image-zones.ts';
-import type { LocatedImage } from './images.ts';
-import { type CodeBlock, type HeadingKind, listTables, type Markup, type MarkupKind, type Span, type Table } from './markup.ts';
-import { HEADING_SIZES, injectCss, MUTED, writeWidthLimit } from './styles.ts';
-import { findButtons } from './table-cursor.ts';
-import { countColumns, countSourceLines, createSourceBreaker, measureCharacter } from './table-layout.ts';
-import { type ColumnWidths, type DrawnRow, type DrawnTable, type EditorMetrics, PART_SIZE, type Selection, styleHoveredTable, styleRowPicture, type TableRenderer } from './table.ts';
+import { computeHoverWidth, computeImageMaxWidth, type ImageSettings, type LocatedImage, readImageSettings } from './images.ts';
+import { setLru, touchLru } from './lru.ts';
+import { type CodeBlock, findLineStart, growToSymbols, type HeadingKind, isTouching, ITEM_PREFIX, listTables, type Markup, type Selection, type Span, type Table } from './markup.ts';
+import { clampInt, FORMULA_SCALE, formatInlineFormula, HEADING_SIZES, injectCss, MUTED, readEditorTypography, type StyledMarkupKind, writeWidthLimit } from './styles.ts';
+import { findButtons, readPrefix } from './table-cursor.ts';
+import { countColumns, countSourceLines, createSourceBreaker, MAX_COLUMNS, measureCharacter } from './table-layout.ts';
+import { type ColumnWidths, type DrawnRow, type DrawnTable, type EditorMetrics, PART_SIZE, styleHoveredTable, styleRowPicture, type TableRenderer } from './table.ts';
 
-export interface TokenStyle {
-    color: string;
-    isItalic: boolean;
-    isBold: boolean;
-}
+type TokenStyle = Omit<CodeToken, 'from' | 'to'>;
 
-// What one editor should show. The keys are markup kinds, token styles as JSON, and the CSS of a formula or a picture on lines of its own, which is as wide as the editor. What belongs to a table has the table, or the table and a row, as its key, which stays while the CSS changes with every keystroke.
+// What one editor should show. The keys are markup kinds, token style keys, and the CSS of a formula or a picture on lines of its own, which is as wide as the editor. What belongs to a table has the table, or the table and a row, as its key, which stays while the CSS changes with every keystroke.
 export interface Drawing {
-    markup: Map<MarkupKind, vscode.DecorationOptions[]>;
+    markup: Map<StyledMarkupKind, vscode.DecorationOptions[]>;
     // The stretches of hidden symbols outside of tables.
     hidden: Span[];
     // Text whose size depends on what it is, by its CSS.
     sized: Map<string, vscode.DecorationOptions[]>;
-    tokens: Map<string, vscode.DecorationOptions[]>;
+    tokens: Map<string, { style: TokenStyle; options: vscode.DecorationOptions[] }>;
     // Each with the CSS of the backgrounds that it stands in for, which draw the same from other lines.
     backgrounds: Map<string, { range: vscode.Range; preferred: string[] }>;
     tableSources: Map<string, { css: string; ranges: vscode.DecorationOptions[] }>;
@@ -32,8 +28,8 @@ export interface Drawing {
     carets: Map<string, { css: string; range: vscode.Range }>;
     // The rules for the pictures that the rows of a table share, by the table and the place of the picture in it.
     parts: Map<string, string>;
-    // The columns of each table, by its number and its header.
-    columns: { number: number; header: string; widths: ColumnWidths[] }[];
+    // The columns of each table, by its number and its header, tagged with whether formulas were drawn.
+    columns: { hasFormulas: boolean; tables: { number: number; header: string; widths: ColumnWidths[] }[] };
     // The rows that no selection touches, with the text of their lines, and the version of the file and the line that they were drawn at.
     rowsAtRest: Map<string, { text: string; drawn: DrawnRow; version: number; line: number }>;
     targets: Map<string, vscode.DecorationOptions[]>;
@@ -52,30 +48,45 @@ export interface Renderers {
     hasImageZones?: (document: vscode.TextDocument) => boolean;
 }
 
-// The TeX fonts have smaller letters than the fonts people use for code.
-const FORMULA_SCALE = 1.2;
-// The widest editor that the drawing follows.
-const MAX_COLUMNS = 500;
+interface DrawMarkupOptions {
+    document: vscode.TextDocument;
+    markups: Markup[];
+    selections: Selection[];
+    settled: Selection[];
+    lines: Span;
+    targetLines: Span;
+    renderers: Renderers;
+    sourceTables?: Table[];
+    folds?: Span[];
+    columnsBefore?: Drawing['columns'];
+    typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>;
+}
+
 // The CSS that was written for text in some lines, by those lines, what is drawn in them, and where the text is. Most lines are the same in the next drawing.
 const writtenCss = new Map<string, string[]>();
 
 // The lines are the ones to draw. Click targets are many, so only the tables on the lines near the ones in view get them. The symbols show around the settled selections, which lag behind the selections while the mouse moves the cursor. The tables to show as source are the ones that the user asked to see as they are written. While the user types, some of the last drawing stays, and the lines in view are drawn anew.
-export function drawMarkup(document: vscode.TextDocument, markups: Markup[], selections: Selection[], settled: Selection[], lines: Span, targetLines: Span, { findFormulaRenderer, highlight, renderTable, locateImage, hasImageZones: checkImageZones }: Renderers, sourceTables: Table[], folds: Span[], columnsBefore: Drawing['columns'], typing?: { view: Span } & Pick<Drawing, 'parts' | 'rowsAtRest'>): Drawing {
-    const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: [], rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, buttons: { columns: [], rows: [] }, lineRules: [] };
+export function drawMarkup({ document, markups, selections, settled, lines, targetLines, renderers: { findFormulaRenderer, highlight, renderTable, locateImage, hasImageZones: checkImageZones }, sourceTables = [], folds = [], columnsBefore, typing }: DrawMarkupOptions): Drawing {
+    const hasFormulas = Boolean(findFormulaRenderer);
+    const drawing: Drawing = { markup: new Map(), hidden: [], sized: new Map(), tokens: new Map(), backgrounds: new Map(), tableSources: new Map(), rowSources: new Map(), rowPictures: new Map(), carets: new Map(), parts: new Map(), columns: { hasFormulas, tables: [] }, rowsAtRest: new Map(), targets: new Map(), rowTargets: { starts: [], ends: [] }, buttons: { columns: [], rows: [] }, lineRules: [] };
+    const previousColumns = columnsBefore?.hasFormulas === hasFormulas ? columnsBefore.tables : [];
     const toSpan = ({ from, to }: Span) => ({ from: document.offsetAt(new vscode.Position(from, 0)), to: document.offsetAt(document.lineAt(to).range.end) });
     const window = toSpan(lines);
     const targetWindow = toSpan(targetLines);
     const view = typing && toSpan(typing.view);
     const toRange = ({ from, to }: Span) => new vscode.Range(document.positionAt(from), document.positionAt(to));
     const cursors = settled.map(({ anchor, active }) => growToSymbols({ from: Math.min(anchor, active), to: Math.max(anchor, active) }, markups));
+    const selectionSpans = selections.map(({ anchor, active }) => ({ from: Math.min(anchor, active), to: Math.max(anchor, active) }));
     const tables = listTables(markups);
+    const tableIndex = new Map(tables.map((table, idx) => [table, idx]));
+    const rowIndexByTable = new Map<Table, Map<number, number>>();
     const drawnTables = new Map<Table, DrawnTable>();
     const formulas = findFormulaRenderer?.(markups.flatMap(({ tex }) => tex ?? []));
     const text = document.getText();
-    const { metrics, wordWrap, wordWrapColumn } = readMetrics(document);
-    const imageSettings = readImageSettings(document);
+    const metrics = readMetrics(document);
+    const { wordWrap, wordWrapColumn, fontSize } = metrics;
+    const imageSettings = readImageSettings();
     const hasImageZones = checkImageZones?.(document) ?? false;
-    const { fontSize } = metrics;
     // In em.
     const lineHeight = metrics.lineHeight / fontSize;
     const isWrapped = wordWrap !== 'off';
@@ -169,8 +180,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
         } else if (kind === 'imageBlock' || kind === 'image') {
             const image = markup.address ? locateImage?.(document, markup.address) : undefined;
             if (kind === 'image') {
-                const hoverMessage = image && new vscode.MarkdownString(`![](${image.uri}|width=${computeHoverWidth(image.size, imageSettings)})`);
-                addTo(drawing.markup, kind, { range, hoverMessage });
+                addTo(drawing.markup, kind, { range, hoverMessage: image && buildImageHover(image, imageSettings) });
                 addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
                 continue;
             }
@@ -181,39 +191,47 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
                 continue;
             }
             // Fallback when CommentZoneWidgets are disabled: borrow asymmetric blank lines above and below, plus hover preview.
-            const hoverMessage = new vscode.MarkdownString(`![](${image.uri}|width=${computeHoverWidth(image.size, imageSettings)})`);
-            addTo(drawing.markup, kind, { range, hoverMessage });
-            const { width = Infinity, height: ownHeight = Infinity } = image.size ?? {};
-            const maxFallbackHeight = imageSettings.imageMaxHeight > 0 ? imageSettings.imageMaxHeight / fontSize : Infinity;
+            addTo(drawing.markup, kind, { range, hoverMessage: buildImageHover(image, imageSettings) });
+            const cappedWidth = computeImageMaxWidth(image.size, imageSettings);
+            const maxHeightFromCap = imageSettings.imageMaxHeight > 0 ? imageSettings.imageMaxHeight / fontSize : Infinity;
+            const maxFallbackHeight = image.size && cappedWidth !== undefined
+                ? Math.min(maxHeightFromCap, (cappedWidth * (image.size.height / image.size.width)) / fontSize)
+                : maxHeightFromCap;
+            const maxFallbackWidth = cappedWidth !== undefined
+                ? cappedWidth / fontSize
+                : imageSettings.imageMaxWidth > 0 ? imageSettings.imageMaxWidth / fontSize : Infinity;
             const { above, below } = measureBlankSpace(range.start.line, document);
-            const measureHeight = (room: number) => Math.min(room - 0.5, ownHeight / fontSize, maxFallbackHeight);
+            const measureHeight = (room: number) => Math.min(room - 0.5, maxFallbackHeight);
             const height = measureHeight((1 + above + below) * lineHeight);
+            const displayWidth = Math.min(height * Math.min(6, image.size ? image.size.width / image.size.height : 6), maxFallbackWidth);
             const top = ((1 + below - above) / 2) * lineHeight - height / 2;
             const background = `background: url("${image.cssAddress}") left center / contain no-repeat;`;
             // The margins let the picture reach over the blank lines around it without pushing its own line down.
-            const css = `display: inline-block; vertical-align: top; width: ${height * Math.min(6, image.size ? width / ownHeight : 6)}em; height: ${height}em; margin: ${top}em 0 ${lineHeight - height - top}em; ${background}`;
+            const css = `display: inline-block; vertical-align: top; width: ${displayWidth}em; height: ${height}em; margin: ${top}em 0 ${lineHeight - height - top}em; ${background}`;
             hidden.push(markup);
             addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(css) } } });
             const left = countColumns(document.lineAt(range.start.line).text.slice(0, range.start.character), metrics.tabSize);
-            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle + ((below - above) / 2) * lineHeight - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;`, { above, below });
+            const maxOverlayWidth = imageSettings.imageMaxWidth > 0 ? ` max-width: ${imageSettings.imageMaxWidth}px !important;` : '';
+            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle + ((below - above) / 2) * lineHeight - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;${maxOverlayWidth}`, { above, below });
         } else if (kind === 'tableRow') {
             const table = markup.table!;
             if (sourceTables.includes(table)) continue;
             // Two tables with the same text are drawn the same way, and the number keeps their click targets apart.
-            const number = tables.indexOf(table);
+            const number = tableIndex.get(table)!;
             let drawnTable = drawnTables.get(table);
             if (!drawnTable) {
                 // The letters of a large heading reach this far into the line below, in pixels: they end about 0.56 em below the middle of their line.
                 const heading = markups.find(({ kind, to }) => kind.startsWith('heading') && to === text.lastIndexOf('\n', table.from - 1));
                 const overhang = heading ? Math.max(0, Math.ceil((0.56 * HEADING_SIZES[heading.kind as HeadingKind] - lineHeight / 2) * fontSize)) : 0;
                 const [header] = table.rows[0].lines;
-                const before = columnsBefore.find((other) => other.number === number && other.header === header) ?? columnsBefore.find((other) => other.header === header) ?? columnsBefore.find((other) => other.number === number);
+                const before = previousColumns.find((other) => other.number === number && other.header === header) ?? previousColumns.find((other) => other.header === header) ?? previousColumns.find((other) => other.number === number);
                 drawnTable = renderTable?.(text, table, number, metrics, selections, cursors, overhang, formulas, before?.widths);
                 if (!drawnTable) continue;
                 drawnTables.set(table, drawnTable);
-                drawing.columns.push({ number, header, widths: drawnTable.columns });
+                rowIndexByTable.set(table, new Map(table.rows.map(({ from }, idx) => [from, idx])));
+                drawing.columns.tables.push({ number, header, widths: drawnTable.columns });
             }
-            const index = table.rows.findIndex(({ from }) => from === markup.from);
+            const index = rowIndexByTable.get(table)!.get(markup.from)!;
             const key = `${number} ${index}`;
             const tableSource = drawing.tableSources.get(`${number}`) ?? { css: drawnTable.source, ranges: [] };
             tableSource.ranges.push({ range });
@@ -230,9 +248,9 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
                 const isInView = !view || isTouching({ from: rows[0].from, to: rows.at(-1)!.to }, view);
                 drawing.parts.set(partKey, (isInView ? undefined : typing!.parts.get(partKey)) ?? drawnTable.drawPart(part));
             }
-            const lineFrom = text.lastIndexOf('\n', markup.from - 1) + 1;
+            const lineFrom = findLineStart(text, markup.from);
             const rowText = text.slice(lineFrom, markup.to);
-            const isAtRest = ![...cursors, ...selections.map(({ anchor, active }) => ({ from: Math.min(anchor, active), to: Math.max(anchor, active) }))].some((selection) => isTouching(selection, { from: lineFrom, to: markup.to }));
+            const isAtRest = ![...cursors, ...selectionSpans].some((selection) => isTouching(selection, { from: lineFrom, to: markup.to }));
             const hasTargets = isTouching(markup, targetWindow);
             const before = isAtRest ? typing?.rowsAtRest.get(key) : undefined;
             const isKept = before?.text === rowText;
@@ -265,13 +283,20 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             addTo(drawing.markup, 'quoteStart', { range: toRange({ from: markup.from, to: markup.from + 1 }) });
         } else if (kind === 'bullet' || kind === 'openTask' || kind === 'doneTask') {
             addTo(drawing.markup, kind, { range: toPictureRange(markup) });
+        } else if (kind === 'lineBreak') {
+            continue;
         } else {
-            addTo(drawing.markup, kind, { range });
+            addTo(drawing.markup, kind as StyledMarkupKind, { range });
         }
 
         if (kind === 'codeBlock' && markup.code && highlight) {
             for (const { from, to, ...style } of locateTokens(text, markup.code, highlight)) {
-                if (isTouching({ from, to }, window)) addTo(drawing.tokens, JSON.stringify(style satisfies TokenStyle), { range: toRange({ from, to }) });
+                if (!isTouching({ from, to }, window)) continue;
+                const tokenKey = `${style.color}|${Number(style.isBold)}|${Number(style.isItalic)}`;
+                const entry = drawing.tokens.get(tokenKey);
+                const option = { range: toRange({ from, to }) };
+                if (entry) entry.options.push(option);
+                else drawing.tokens.set(tokenKey, { style, options: [option] });
             }
         }
     }
@@ -282,22 +307,18 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     const linesNow = new Map<string, DrawnLines>();
     // Writes CSS for a text whose look depends on the lines around it. The places that the function gets are counted from the start of those lines.
     const writeInLines = (span: Span, gaps: (Span & { width: number })[], kind: string, write: (lines: DrawnLines, from: number, to: number) => string[]): string[] => {
-        const start = text.lastIndexOf('\n', span.from - 1) + 1;
+        const start = findLineStart(text, span.from);
         const end = text.indexOf('\n', span.to);
         const source = text.slice(start, end === -1 ? text.length : end);
         const inside = gaps.filter(({ from, to }) => from >= start && to <= start + source.length).map(({ from, to, width }) => ({ from: from - start, to: to - start, width }));
         const linesKey = JSON.stringify([source, inside, wordWrap, wordWrapColumn, metrics.tabSize, metrics.rightMargin, lineHeight]);
         const key = `${kind} ${span.from - start} ${span.to - start} ${linesKey}`;
-        let css = writtenCss.get(key);
-        if (css) {
-            writtenCss.delete(key);
-            writtenCss.set(key, css);
-        } else {
+        let css = touchLru(writtenCss, key);
+        if (!css) {
             const lines = linesNow.get(linesKey) ?? measureDrawnLines(source, inside, metrics);
             linesNow.set(linesKey, lines);
             css = write(lines, span.from - start, span.to - start);
-            if (writtenCss.size >= 1500) writtenCss.delete(writtenCss.keys().next().value!);
-            writtenCss.set(key, css);
+            setLru(writtenCss, key, css, 1500);
         }
         return css;
     };
@@ -352,7 +373,8 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     for (const table of isWrapped ? drawnTables.keys() : []) {
         const { forColumn, forRow } = findButtons(text, table);
         if (forColumn.length === 0) continue;
-        drawing.tableSources.get(`${tables.indexOf(table)}`)!.css += ` ${styleHoveredTable(tables.indexOf(table), forRow !== undefined)}`;
+        const id = tableIndex.get(table)!;
+        drawing.tableSources.get(`${id}`)!.css += ` ${styleHoveredTable(id, forRow !== undefined)}`;
         const toPlaces = (offsets: number[]) => offsets.filter((offset) => targetWindow.from <= offset && offset <= targetWindow.to).map((offset) => ({ range: toRange({ from: offset, to: offset }) }));
         drawing.buttons.columns.push(...toPlaces(forColumn));
         if (forRow !== undefined) drawing.buttons.rows.push(...toPlaces([forRow]));
@@ -372,7 +394,7 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
             // With the first half of a Windows line ending hidden as well, a click to the right of the line would not find its end.
             const end = from + whole.replace(/\r$/, '').length;
             // The indentation of a line stays, and so do the symbols of a quote in front of it.
-            if (number > 0) from += /^[ \t>]*/.exec(whole)![0].length;
+            if (number > 0) from += readPrefix(whole).length;
             const line = text.slice(from, end);
             if (line.length === 1 && !formulaWidths.has(from)) addTo(drawing.markup, 'hidden', { range: toRange({ from, to: end }) });
             else if (line.length > 1) {
@@ -386,55 +408,45 @@ export function drawMarkup(document: vscode.TextDocument, markups: Markup[], sel
     return drawing;
 }
 
+function buildImageHover(image: LocatedImage, imageSettings: ImageSettings): vscode.MarkdownString {
+    return new vscode.MarkdownString(`![](${image.uri}|width=${computeHoverWidth(image.size, imageSettings)})`);
+}
+
 // The functions in the metrics live as long as the tables that are kept, so they are made here, away from the rest of a drawing.
-function readMetrics(document: vscode.TextDocument): { metrics: EditorMetrics; wordWrap: string; wordWrapColumn: number } {
+function readMetrics(document: vscode.TextDocument): EditorMetrics {
     const settings = vscode.workspace.getConfiguration('editor', document);
-    const rawLineSetting = settings.get<unknown>('lineHeight', 0);
-    const lineSetting = typeof rawLineSetting === 'number' && Number.isFinite(rawLineSetting) && rawLineSetting >= 0 ? rawLineSetting : 0;
-    // VS Code's own rules for the height of a line: 0 means automatic, a small number is a multiple of the font size instead of pixels, and the height is in whole pixels.
-    const automatic = process.platform === 'darwin' ? 1.5 : 1.35;
-    const fontSize = clampMetric(settings.get<unknown>('fontSize', 12), 12, 6, 128);
-    const rawLineHeight = Math.round(lineSetting === 0 ? automatic * fontSize : lineSetting < 8 ? lineSetting * fontSize : lineSetting);
-    const lineHeight = Math.min(256, Math.max(8, Number.isFinite(rawLineHeight) ? rawLineHeight : Math.round(automatic * fontSize)));
-    const wordWrapColumn = clampMetric(settings.get<unknown>('wordWrapColumn', 80), 80, 1, 10000, true);
+    const { fontSize, lineHeight, tabSize } = readEditorTypography(document, settings);
+    const wordWrapColumn = clampInt(settings.get<unknown>('wordWrapColumn', 80), 80, 1, 10000);
     const wordWrap = settings.get<string>('wordWrap', 'on');
     const isWrapped = wordWrap !== 'off';
-    const scrollbarWidth = clampMetric(settings.get<unknown>('scrollbar.verticalScrollbarSize', 14), 14, 0, 64, true);
+    const scrollbarWidth = clampInt(settings.get<unknown>('scrollbar.verticalScrollbarSize', 14), 14, 0, 64);
     const hasMinimap = settings.get<boolean>('minimap.enabled', false);
-    const tabSize = clampMetric(settings.get<unknown>('tabSize', 4), 4, 1, 32, true);
-    const cursorWidth = clampMetric(settings.get<unknown>('cursorWidth', 0), 2, 1, 32, true);
+    const rawCursorWidth = settings.get<unknown>('cursorWidth', 0);
+    // VS Code draws a cursor of no width as two pixels.
+    const cursorWidth = rawCursorWidth === 0 ? 2 : clampInt(rawCursorWidth, 2, 1, 32);
     // Everything that scrolls is as wide as the text and the minimap together. Only VS Code's scroll bar at the bottom says how wide the text is, without the width of the other scroll bar. It stands in front of the text here, because the browser can only ask for the size of what comes before.
     const styleWindow = (name: string) => (hasMinimap
         ? `.editor-scrollable:has(${name}) > .scrollbar.horizontal:not(&) { position: relative !important; top: 100% !important; translate: 0 -100%; anchor-name: --text; }
             .editor-scrollable:has(${name}) > .lines-content:not(&) { container-type: inline-size; box-sizing: content-box; width: calc(anchor-size(--text width) + ${scrollbarWidth}px) !important; padding-right: 100000px; }`
         : `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }`);
-    const metrics: EditorMetrics = {
+    return {
         fontFamily: settings.get<string>('fontFamily', 'monospace'),
         fontSize,
         lineHeight,
         tabSize,
+        wordWrap,
+        wordWrapColumn,
+        hasMinimap,
+        scrollbarWidth,
         // VS Code leaves two pixels free beside the scroll bar.
         rightMargin: scrollbarWidth + 2,
         findWrapColumn: (columns) => ({ off: Infinity, wordWrapColumn, bounded: Math.min(columns, wordWrapColumn) })[wordWrap] ?? columns,
         // VS Code makes its layers as wide as the widest line, and a line with emoji can be wider than the window although it wraps. So a layer gets the width of the window, and behind it enough room for any line.
         // What is in a line asks the line for the width. An older browser engine keeps the answer to every rule for as long as the element that it asked is there, so with the layer alone every key would take longer than the one before.
         styleContainer: (layer, name = '&') => `${isWrapped ? styleWindow(name) : ''} ${layer}:has(${name}):not(&) { container-type: inline-size; ${isWrapped ? 'box-sizing: content-box; width: 100cqw !important; padding-right: 100000px;' : ''} }${layer === '.view-lines' ? ` .view-lines:has(${name}) > .view-line:not(&) { width: 100cqw !important; container-type: inline-size; }` : ''}`,
-        // VS Code draws a cursor of no width as two pixels.
         cursorWidth,
         cursorBlinking: settings.get<string>('cursorBlinking', 'blink'),
     };
-    return { metrics, wordWrap, wordWrapColumn };
-}
-
-function clampMetric(value: unknown, fallback: number, min: number, max: number, floor = false): number {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-    const normalized = floor ? Math.floor(value) : value;
-    if (min > 0 ? normalized <= 0 : normalized < 0) return fallback;
-    return Math.min(max, Math.max(min, normalized));
-}
-
-function isTouching(a: Span, b: Span): boolean {
-    return a.from <= b.to && a.to >= b.from;
 }
 
 function addTo<Key>(map: Map<Key, vscode.DecorationOptions[]>, key: Key, option: vscode.DecorationOptions): void {
@@ -443,48 +455,42 @@ function addTo<Key>(map: Map<Key, vscode.DecorationOptions[]>, key: Key, option:
     else map.set(key, [option]);
 }
 
-// A cursor next to one of several symbols that touch, such as the stars of ***both***, is next to all of them.
-export function growToSymbols({ from, to }: Span, markups: Markup[]): Span {
-    const symbol = markups.find((markup) => markup.kind === 'hidden' && isTouching(markup, { from, to }) && (markup.from < from || markup.to > to));
-    return symbol ? growToSymbols({ from: Math.min(from, symbol.from), to: Math.max(to, symbol.to) }, markups) : { from, to };
-}
-
-export function formatInlineFormula({ image, width, height, depth }: Formula, maxHeight: number): { css: string; width: number; height: number; depth: number } {
-    const scale = Math.min(FORMULA_SCALE, maxHeight / height);
-    // The margins make the line see a box no taller than a letter, so a tall formula does not push its line down.
-    const margin = `${0.8 - (height - depth) * scale}em 0 ${-depth * scale}em`;
-    return { css: `display: inline-block; width: ${width * scale}em; height: ${height * scale}em; max-width: 100%; margin: ${margin}; background: currentColor; -webkit-mask: url("${image}") center / contain no-repeat;`, width: width * scale, height: height * scale, depth: depth * scale };
+function readTrimmedLine(document: { lineCount: number; lineAt: (line: number) => { text: string } }, line: number): string | undefined {
+    return line >= 0 && line < document.lineCount ? document.lineAt(line).text.trim() : undefined;
 }
 
 // How much of each blank line around something on lines of its own it can take, as a part of the line.
 function measureFree(first: number, last: number, document: vscode.TextDocument): number {
-    const readLine = (number: number) => (number >= 0 && number < document.lineCount ? document.lineAt(number).text.trim() : undefined);
     // The lines between the paragraphs of a quote have a > and nothing else.
-    const isQuoted = readLine(first)!.startsWith('>');
+    const isQuoted = (readTrimmedLine(document, first) ?? '').startsWith('>');
+    const blankPattern = isQuoted ? /^[\s>]*$/ : /^$/;
     const [above, below] = [[first - 1, first - 2], [last + 1, last + 2]].map(([blank, beyond]) => {
-        const neighbor = readLine(beyond) ?? '';
-        if (!(isQuoted ? /^[\s>]*$/ : /^$/).test(readLine(blank) ?? 'none')) return 0;
+        const neighbor = readTrimmedLine(document, beyond) ?? '';
+        if (!blankPattern.test(readTrimmedLine(document, blank) ?? 'none')) return 0;
+        const stripped = neighbor.replace(ITEM_PREFIX, '');
         // A blank line between two pictures or formulas is shared by both, and a block of code can reach a little into the one above it.
-        return /^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?(?:!\[|\$\$)|\$\$$/.test(neighbor) ? 0.5 : /^[\s>]*(?:```|~~~)/.test(neighbor) ? 0.75 : 1;
+        return stripped.startsWith('![') || stripped.startsWith('$$') || neighbor.endsWith('$$') ? 0.5 : /^(?:```|~~~)/.test(stripped) ? 0.75 : 1;
     });
     return Math.min(above, below);
 }
 
 // Counts consecutive blank lines above and below an image line (up to 6 each) for fallback rendering when inline CommentZoneWidgets are disabled.
 export function measureBlankSpace(line: number, document: { lineCount: number; lineAt: (line: number) => { text: string } }): { above: number; below: number } {
-    const readLine = (number: number) => (number >= 0 && number < document.lineCount ? document.lineAt(number).text.trim() : undefined);
-    const isQuoted = readLine(line)!.startsWith('>');
+    const current = readTrimmedLine(document, line);
+    if (current === undefined) return { above: 0, below: 0 };
+    const isQuoted = current.startsWith('>');
     const blankPattern = isQuoted ? /^[\s>]*$/ : /^$/;
     const maxBorrow = 6;
     const countSide = (step: -1 | 1): number => {
         let count = 0;
         // Scan up to 2 * maxBorrow blank lines so two adjacent images sharing up to 12 blank lines still split the space without overlapping.
-        while (count < maxBorrow * 2 && blankPattern.test(readLine(line + step * (count + 1)) ?? 'none')) count++;
+        while (count < maxBorrow * 2 && blankPattern.test(readTrimmedLine(document, line + step * (count + 1)) ?? 'none')) count++;
         if (count === 0) return 0;
-        const beyond = readLine(line + step * (count + 1)) ?? '';
-        if (/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?!\[/.test(beyond)) return Math.min(maxBorrow, count / 2);
-        if (/^[\s>]*(?:(?:[-*+]|\d+[.)])\s+)?\$\$|\$\$$/.test(beyond)) return Math.min(maxBorrow, count === 1 ? 0.5 : count - 1);
-        if (/^[\s>]*(?:```|~~~)/.test(beyond)) return Math.min(maxBorrow, count - 0.25);
+        const beyond = readTrimmedLine(document, line + step * (count + 1)) ?? '';
+        const stripped = beyond.replace(ITEM_PREFIX, '');
+        if (stripped.startsWith('![')) return Math.min(maxBorrow, count / 2);
+        if (stripped.startsWith('$$') || beyond.endsWith('$$')) return Math.min(maxBorrow, count === 1 ? 0.5 : count - 1);
+        if (/^(?:```|~~~)/.test(stripped)) return Math.min(maxBorrow, count - 0.25);
         return Math.min(maxBorrow, count);
     };
     return { above: countSide(-1), below: countSide(1) };
