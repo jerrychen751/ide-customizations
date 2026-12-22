@@ -1,3 +1,9 @@
+import { setLru, touchLru } from './lru.ts';
+
+// The widest editor that a layout follows.
+export const MAX_COLUMNS = 500;
+export const graphemeSegmenter = new Intl.Segmenter();
+
 // One thing in a cell that cannot be split: a character, or a whole formula. Its width is in columns.
 export interface CellUnit {
     width: number;
@@ -28,9 +34,13 @@ interface Word {
     isAtomic: boolean;
 }
 
+function normalizeTabSize(tabSize: number): number {
+    return Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
+}
+
 // How many columns a text at the start of a line takes.
 export function countColumns(text: string, tabSize: number): number {
-    const step = Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
+    const step = normalizeTabSize(tabSize);
     return [...text].reduce((columns, char) => columns + (char === '\t' ? step - (columns % step) : 1), 0);
 }
 
@@ -39,17 +49,13 @@ const sourceCounts = new Map<string, number[]>();
 
 // How many lines VS Code breaks a line of source into, for each wrap column from 1 up. An extension cannot ask, so this follows createLineBreaks in VS Code's monospaceLineBreaksComputer.ts.
 export function countSourceLines(line: string, maxColumn: number, tabSize: number): number[] {
-    const step = Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
+    const step = normalizeTabSize(tabSize);
     const key = `${maxColumn} ${step} ${line}`;
-    let counts = sourceCounts.get(key);
-    if (counts) {
-        sourceCounts.delete(key);
-        sourceCounts.set(key, counts);
-    } else {
+    let counts = touchLru(sourceCounts, key);
+    if (!counts) {
         const breakSource = createSourceBreaker(line, step);
         counts = Array.from({ length: maxColumn }, (_value, i) => breakSource(i + 1).length);
-        if (sourceCounts.size >= 1000) sourceCounts.delete(sourceCounts.keys().next().value!);
-        sourceCounts.set(key, counts);
+        setLru(sourceCounts, key, counts, 1000);
     }
     return counts;
 }
@@ -100,7 +106,7 @@ export function findLineStarts(line: string, wrapColumn: number, tabSize: number
 
 // The width of each character of a line of source in columns, and whether VS Code may break the line in front of it.
 function readSourceCharacters(line: string, tabSize: number): { char: string; width: number; canBreak: boolean }[] {
-    const step = Number.isFinite(tabSize) && tabSize >= 1 ? Math.floor(tabSize) : 4;
+    const step = normalizeTabSize(tabSize);
     const breakAfter = ' \t})]?|/&.,;¢°′″‰℃、。｡､￠，．：；？！％・･ゝゞヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻ｧｨｩｪｫｬｭｮｯｰ”〉》」』】〕）］｝｣';
     const breakBefore = '([{‘“〈《「『【〔（［｛｢£¥＄￡￥+＋';
     let previous: string | undefined;
@@ -153,7 +159,11 @@ export function breakCellLines(units: CellUnit[], width: number): number[] {
     return starts;
 }
 
+const wordsByUnits = new WeakMap<CellUnit[], Word[]>();
+
 function splitWords(units: CellUnit[]): Word[] {
+    const cached = wordsByUnits.get(units);
+    if (cached) return cached;
     const words: Word[] = [];
     let isInWord = false;
     let gap = 0;
@@ -169,6 +179,7 @@ function splitWords(units: CellUnit[]): Word[] {
         gap = 0;
         words.at(-1)!.width += width;
     }
+    wordsByUnits.set(units, words);
     return words;
 }
 
@@ -340,33 +351,39 @@ export function countFrameColumns(columns: number, padding: number, fontSize: nu
 const CLOSE_LINES = 1.15;
 export const CLOSEST_LINES = 1.02;
 
-// Fits the whole table into the lines its source takes, with the lines of text as far apart as that allows and the first padding that fits. The closest lines are for a font size of one pixel. The rows share the height: a row that needs more than its own source lines takes it from the rows that need less. The table starts a little lower, by the overhang, where it has the room for that. Undefined when the text does not fit at its full size.
-export function layoutTable(chooseWidths: (room: number) => number[] | undefined, cellLines: (number[] | undefined)[][], sourceLines: number[], wrapColumn: number, fontSize: number, lineHeight: number, overhang = 0, paddings = [2, 1], closest = CLOSE_LINES): TableLayout | undefined {
+// Fits fixed column widths and padding into the lines of source, or returns undefined when text cannot fit at its full size.
+export function fitTableRows(widths: number[], padding: number, cellLines: (number[] | undefined)[][], sourceLines: number[], fontSize: number, lineHeight: number, overhang = 0, closest = CLOSE_LINES): TableLayout | undefined {
     const tightest = Math.ceil(fontSize * closest);
     const natural = sourceLines.map((lines) => lines * lineHeight);
     const total = natural.reduce((sum, height) => sum + height, 0);
+    // With half the space around the text of a cell, there is no free pixel above the line under a row either.
+    const border = padding;
+    const tallest = cellLines.map((row) => Math.max(1, ...row.map((lines, column) => lines?.[widths[column] - 1] ?? 1)));
+    // The first row also has a line above it.
+    const textHeight = Math.min(lineHeight, Math.floor((total - border * tallest.length - 1) / tallest.reduce((sum, lines) => sum + lines, 0)));
+    if (textHeight < tightest) return undefined;
+    const needed = tallest.map((lines, row) => lines * textHeight + border + (row === 0 ? 1 : 0));
+    // A row starts where its source does, unless the rows above need that room or the rows below need it to start sooner.
+    const tops: number[] = [];
+    let above = 0;
+    let below = needed.reduce((sum, height) => sum + height, 0);
+    let start = 0;
+    for (const [row, height] of needed.entries()) {
+        tops.push(Math.max(above, Math.min(row === 0 ? overhang : start, total - below)));
+        above = tops[row] + height;
+        below -= height;
+        start += natural[row];
+    }
+    return { widths, padding, lineHeight: textHeight, tops, heights: tops.map((top, row) => (tops[row + 1] ?? total) - top), lines: tallest };
+}
+
+// Fits the whole table into the lines its source takes, with the lines of text as far apart as that allows and the first padding that fits. The closest lines are for a font size of one pixel. The rows share the height: a row that needs more than its own source lines takes it from the rows that need less. The table starts a little lower, by the overhang, where it has the room for that. Undefined when the text does not fit at its full size.
+export function layoutTable(chooseWidths: (room: number) => number[] | undefined, cellLines: (number[] | undefined)[][], sourceLines: number[], wrapColumn: number, fontSize: number, lineHeight: number, overhang = 0, paddings = [2, 1], closest = CLOSE_LINES): TableLayout | undefined {
     for (const padding of paddings) {
-        // With half the space around the text of a cell, there is no free pixel above the line under a row either.
-        const border = padding;
         const widths = chooseWidths(wrapColumn - countFrameColumns(cellLines[0].length, padding, fontSize));
         if (!widths) continue;
-        const tallest = cellLines.map((row) => Math.max(1, ...row.map((lines, column) => lines?.[widths[column] - 1] ?? 1)));
-        // The first row also has a line above it.
-        const textHeight = Math.min(lineHeight, Math.floor((total - border * tallest.length - 1) / tallest.reduce((sum, lines) => sum + lines, 0)));
-        if (textHeight < tightest) continue;
-        const needed = tallest.map((lines, row) => lines * textHeight + border + (row === 0 ? 1 : 0));
-        // A row starts where its source does, unless the rows above need that room or the rows below need it to start sooner.
-        const tops: number[] = [];
-        let above = 0;
-        let below = needed.reduce((sum, height) => sum + height, 0);
-        let start = 0;
-        for (const [row, height] of needed.entries()) {
-            tops.push(Math.max(above, Math.min(row === 0 ? overhang : start, total - below)));
-            above = tops[row] + height;
-            below -= height;
-            start += natural[row];
-        }
-        return { widths, padding, lineHeight: textHeight, tops, heights: tops.map((top, row) => (tops[row + 1] ?? total) - top), lines: tallest };
+        const layout = fitTableRows(widths, padding, cellLines, sourceLines, fontSize, lineHeight, overhang, closest);
+        if (layout) return layout;
     }
     return undefined;
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { breakCellLines, countCellLines, countSourceLines, findLineStarts, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, weighCutWords, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
+import { breakCellLines, countCellLines, countColumns, countSourceLines, findLineStarts, fitTableRows, layoutTable, measureCharacter, measureLongestWord, planWidths, shareWidths, weighCutWords, widenColumns } from '../src/features/markdown-editing/table-layout.ts';
 
 const split = (text: string) => [...text].map((char) => ({ width: measureCharacter(char), isSpace: char === ' ', canBreakAfter: char === '/' }));
 
@@ -21,6 +21,9 @@ test('wraps a line of source where VS Code does', () => {
     assert.equal(count('\taaaa', 8), 1);
     assert.equal(count('\taaaa', 7), 2);
     assert.equal(count('\taaaa bbbb cc', 9), 3);
+    // Invalid tab sizes fall back cleanly to 4 columns.
+    assert.equal(countColumns('\tab', 0), 6);
+    assert.equal(countColumns('\tab', Number.NaN), 6);
 });
 
 test('finds every place where VS Code can start a line at a width or a wider one', () => {
@@ -127,4 +130,8 @@ test('keeps the text at its full size, and has no layout when it cannot fit', ()
     // A row that needs more than its own lines takes the room that another row leaves free.
     const shared = layoutTable(chooseWidths, lines, [2, 4], 40, 12, 18)!;
     assert.deepEqual([shared.tops, shared.heights], [[0, 21], [21, 87]]);
+    // fitTableRows matches layoutTable directly on fixed widths and padding without a dummy wrapColumn.
+    assert.deepEqual(fitTableRows(roomy.widths, roomy.padding, lines, [2, 2], 12, 18), roomy);
+    assert.deepEqual(fitTableRows(lowered.widths, lowered.padding, lines, [2, 2], 12, 18, 4), lowered);
+    assert.equal(fitTableRows(narrow.widths, narrow.padding, lines, [2, 1], 12, 18), undefined);
 });
