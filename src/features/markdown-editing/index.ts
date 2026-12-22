@@ -57,6 +57,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const quoteLine = selectPart(markupTypes.get('quoteLine')!, 1);
     const quoteRow = `.view-line:not(:has(> span > ${selectPart(markupTypes.get('quoteStart')!, 1)})) > span > ${quoteLine}:not(${quoteLine} ~ ${quoteLine}):not(&)`;
     ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss(`${quoteRow} { margin-left: 8px; } ${quoteRow}::before { content: ''; position: absolute; top: 0; bottom: 0; margin-left: -8px; border-left: 3px solid ${LINE_COLOR}; }`)));
+    // Antigravity's empty-line and marker inlay hints paint an opaque line-highlight strip past the cursor, covering the code-block tint on the right part of the line.
+    ruleTypes.push(vscode.window.createTextEditorDecorationType(injectCss('[data-mode-id="markdown"] .antigravity-inlay-hint-widget .background:not(&) { display: none !important; }')));
     const parsed = new WeakMap<vscode.TextDocument, { version: number; markups: Markup[] }>();
     const drawn = new WeakMap<vscode.TextEditor, DrawnState>();
     // The selections that show their symbols, and the version of the file that their places are in. While the mouse moves the cursor, they stay as they were.
