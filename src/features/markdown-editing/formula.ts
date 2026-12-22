@@ -4,6 +4,7 @@ import { TeX } from 'mathjax-full/js/input/tex.js';
 import { AllPackages } from 'mathjax-full/js/input/tex/AllPackages.js';
 import { mathjax } from 'mathjax-full/js/mathjax.js';
 import { SVG } from 'mathjax-full/js/output/svg.js';
+import { setLru } from './lru.ts';
 
 // Sizes are in em of the text around the formula.
 export interface Formula {
@@ -31,9 +32,7 @@ export function findFormulaRenderer(formulas: string[]): FormulaRenderer {
     const definitions = defining.join('\n');
     const renderer = renderers.get(definitions) ?? createFormulaRenderer(definitions, defining);
     // The one that was asked for last goes last, and the first one goes.
-    renderers.delete(definitions);
-    renderers.set(definitions, renderer);
-    if (renderers.size > 4) renderers.delete(renderers.keys().next().value!);
+    setLru(renderers, definitions, renderer, 4);
     return renderer;
 }
 
@@ -61,8 +60,8 @@ function createFormulaRenderer(definitions: string, defining: string[]): Formula
 export function createFormulaCache(maxCount: number, maxChars: number): {
     get: (key: string) => { isHit: boolean; value: Formula | undefined };
     set: (key: string, formula: Formula | undefined) => void;
-    size: () => number;
-    chars: () => number;
+    countEntries: () => number;
+    countChars: () => number;
 } {
     const drawn = new Map<string, Formula | undefined>();
     let totalChars = 0;
@@ -91,8 +90,8 @@ export function createFormulaCache(maxCount: number, maxChars: number): {
             drawn.set(key, formula);
             totalChars += chars;
         },
-        size: () => drawn.size,
-        chars: () => totalChars,
+        countEntries: () => drawn.size,
+        countChars: () => totalChars,
     };
 }
 

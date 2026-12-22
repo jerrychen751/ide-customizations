@@ -562,25 +562,25 @@ test('formula caches enforce renderer limit (4) and per-renderer count and char-
     const makeFormula = (size: number) => ({ image: 'x'.repeat(size), width: 1, height: 1, depth: 0 });
     cache.set('a', makeFormula(10));
     cache.set('b', makeFormula(10));
-    assert.equal(cache.size(), 2);
-    assert.equal(cache.chars(), 20);
+    assert.equal(cache.countEntries(), 2);
+    assert.equal(cache.countChars(), 20);
     // Touch 'a' so 'b' becomes LRU; adding 10 chars exceeds budget 25 and evicts 'b'.
     assert.equal(cache.get('a').isHit, true);
     cache.set('c', makeFormula(10));
     assert.equal(cache.get('b').isHit, false);
     assert.equal(cache.get('a').isHit, true);
     assert.equal(cache.get('c').isHit, true);
-    assert.equal(cache.chars(), 20);
+    assert.equal(cache.countChars(), 20);
 
     // Oversized entry exceeding maxChars is skipped without evicting existing cached entries.
     cache.set('huge', makeFormula(30));
     assert.equal(cache.get('huge').isHit, false);
     assert.equal(cache.get('a').isHit, true);
     assert.equal(cache.get('c').isHit, true);
-    assert.equal(cache.size(), 2);
-    assert.equal(cache.chars(), 20);
+    assert.equal(cache.countEntries(), 2);
+    assert.equal(cache.countChars(), 20);
 
-    // Count cap (3) evicts LRU even when char budget has room.
+    // Count cap (2) evicts LRU even when char budget has room.
     const countCache = createFormulaCache(2, 1000);
     countCache.set('k1', makeFormula(5));
     countCache.set('k2', makeFormula(5));
@@ -589,8 +589,8 @@ test('formula caches enforce renderer limit (4) and per-renderer count and char-
     assert.equal(countCache.get('k2').isHit, false);
     assert.equal(countCache.get('k1').isHit, true);
     assert.equal(countCache.get('k3').isHit, true);
-    assert.equal(countCache.size(), 2);
-    assert.equal(countCache.chars(), 10);
+    assert.equal(countCache.countEntries(), 2);
+    assert.equal(countCache.countChars(), 10);
 });
 
 test('highlighter cache uses true LRU eviction with a 200-entry cap', async () => {
