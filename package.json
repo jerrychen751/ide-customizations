@@ -18,7 +18,8 @@
   ],
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "The language servers for code blocks in Markdown start only in a trusted folder."
     },
     "virtualWorkspaces": true
   },
@@ -647,6 +648,41 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Save the file or notebook in front after `#files.autoSaveDelay#`, except while an Antigravity inline diff is under review in it. Does nothing unless `#files.autoSave#` is `off`."
+        },
+        "ideCustomizations.markdownCodeIntel.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show types, documentation, errors and unknown names in the CUDA, C++, C, Python, TypeScript and JavaScript code blocks of Markdown files. A language server starts when a file with such a block is in view."
+        },
+        "ideCustomizations.markdownCodeIntel.joinPythonBlocks": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Read all Python blocks of a file as one program, so that a block knows the names from the blocks above it. When off, each block stands alone."
+        },
+        "ideCustomizations.markdownCodeIntel.idleMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0.1,
+          "maximum": 35000,
+          "markdownDescription": "Stop a language server after this many minutes without use. It starts again when it is needed."
+        },
+        "ideCustomizations.markdownCodeIntel.clangdPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path of `clangd`, for CUDA, C++ and C. When empty, the one from Homebrew's LLVM comes first, then `PATH`."
+        },
+        "ideCustomizations.markdownCodeIntel.basedpyrightPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path of `basedpyright-langserver`, for Python. When empty, it is searched for in `PATH` and `~/.local/bin`."
+        },
+        "ideCustomizations.markdownCodeIntel.tsserverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path of a `tsserver.js`, for TypeScript and JavaScript. When empty, the one that comes with the editor is used."
         },
         "ideCustomizations.markdownEditing.enabled": {
           "type": "boolean",

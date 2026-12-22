@@ -7,6 +7,7 @@ await build({
     entryPoints: [
         'src/extension.ts',
         'src/features/diff-safe-auto-save/index.ts',
+        'src/features/markdown-code-intel/index.ts',
         'src/features/markdown-editing/index.ts',
         'src/features/markdown-editing/formula.ts',
         'src/features/markdown-editing/highlighter.ts',

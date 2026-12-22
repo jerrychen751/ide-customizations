@@ -7,6 +7,7 @@ interface Feature {
 
 const FEATURES: Feature[] = [
     { setting: 'ideCustomizations.diffSafeAutoSave.enabled', load: () => import('./features/diff-safe-auto-save/index.ts') },
+    { setting: 'ideCustomizations.markdownCodeIntel.enabled', load: () => import('./features/markdown-code-intel/index.ts') },
     { setting: 'ideCustomizations.markdownEditing.enabled', load: () => import('./features/markdown-editing/index.ts') },
 ];
 

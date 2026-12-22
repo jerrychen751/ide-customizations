@@ -16,6 +16,28 @@ My own editor features for VS Code, Antigravity IDE and Cursor, in one extension
     - Frontmatter is dimmed, diffs stay as they are written, and `<` does not auto-close with `>` in Markdown (while `{`, `[`, and `(` still do).
     - Headings do not collect at the top of the editor while scrolling, and the first line has a little room above it. Both are defaults for Markdown files, so they also apply while this feature is off. To change them, set `editor.stickyScroll.enabled` or `editor.padding.top` under `[markdown]` in the user settings.
     - Settings: `ideCustomizations.markdownEditing.enabled`, `ideCustomizations.markdownEditing.imageMaxHeight` (default `600`, `0` for unlimited), `ideCustomizations.markdownEditing.imageMaxWidth` (default `0`, fit editor width)
+- `markdown-code-intel`: checks the CUDA, C++, C, Python, TypeScript and JavaScript code blocks of a Markdown file, and explains the names in them. It only shows things and never changes the text.
+    - Hovering over a name shows its signature, types and documentation, and the header or module that it comes from. Go to Definition opens that place.
+    - Errors get a red underline, and warnings and unused code a yellow one. A name that the language does not know, such as a typo, also gets a dotted red frame, and its hover often suggests the right name.
+    - Blocks may be in a quote or a list, and pasted line numbers do not count as code. Code outside of a function is checked as if it were inside of one, and C, C++ and CUDA blocks without an `#include` get the standard headers.
+    - The Python blocks of a file are read as one program from top to bottom. Every other block stands alone.
+    - It needs a language server for each group of languages: clangd for CUDA, C++ and C (`brew install llvm`), basedpyright for Python (`uv tool install basedpyright`), and for TypeScript and JavaScript the one that comes with the editor. A missing one is named in the "IDE Customizations" output channel, and the other languages still work. A server starts with the first block that needs it and stops after five minutes without use.
+    - CUDA blocks need a clangd settings file (`~/Library/Preferences/clangd/config.yaml`) with the flags for `.cu` files and the path of the CUDA headers.
+    - Settings: `ideCustomizations.markdownCodeIntel.enabled`, `.joinPythonBlocks`, `.idleMinutes`, `.clangdPath`, `.basedpyrightPath` and `.tsserverPath`
+
+## Limits of markdown-code-intel
+
+- It works in trusted folders and on files on this computer only, because clangd reads the settings files next to a note and in every folder above it, and basedpyright runs the project's Python to find its packages. For a note from outside the opened folder, the files around it do not count.
+- Python comes from the Python extension. Without it, the nearest `.venv` inside the opened folder counts, and then `python3`.
+- A block that uses names from an earlier block in another language than Python shows them as unknown.
+- In Python, the blocks below a bracket that is never closed get no findings, since they count as a part of it.
+- When a later Python block defines a class or a function again, some mistakes in earlier blocks that use it are not reported. When one Python block has a variable or an import with the name of a function or class in another, only errors of syntax and unknown names and modules are reported on a line with that name.
+- In JavaScript, an unknown property of the window, or of a page element, event or error whose exact kind TypeScript does not know, is reported only when TypeScript suggests another spelling, since the code may be right.
+- JavaScript converts basic types, a variable may change its type, and an object may lack a property that a function reads, so none of these is reported unless a comment in the block states the types.
+- In every language but Python, the outermost variables, functions and types of an excerpt are not reported as unused, since the part that is not shown may use them. Unused imports are. A block of C, C++ or CUDA with a `main` function counts as a whole program.
+- In TypeScript, a member that only some types of a union have is not reported when the block contains `: true` or `: false`, since only strict mode tells types apart by such a property.
+- Every block of TypeScript counts as a module, so an interface with the name of a built-in type, such as `Window`, adds members to that type only inside of `declare global`.
+- Members of a TypeScript or JavaScript class that stand outside of their class are reported as errors.
 
 ## Limits of markdown-editing
 
@@ -44,7 +66,13 @@ npm run install:ides
 
 The second command checks the types, runs the tests, builds `ide-customizations.vsix` and installs it in each of the three editors that is present. It looks for them in `/Applications`, so it works on macOS only. Reload their windows afterwards.
 
-`test/diff-safe-auto-save.js` runs inside a separate VS Code window. The command is at the top of the file.
+`test/diff-safe-auto-save.js` and `test/markdown-code-intel.js` run inside a separate window of the editor. The command is at the top of each file.
+
+```bash
+npm run test:lsp
+```
+
+This compares code blocks with real files in the real language servers, and checks that none of them stays behind. It needs clangd with settings for CUDA, basedpyright, Node.js, and VS Code or Antigravity IDE.
 
 ## Adding a feature
 
