@@ -37,6 +37,9 @@ class MockPosition {
         this.line = line;
         this.character = character;
     }
+    translate(lines: number, characters: number): MockPosition {
+        return new MockPosition(this.line + lines, this.character + characters);
+    }
 }
 
 class MockRange {
@@ -127,11 +130,13 @@ let nextDecorationKey = 'decor';
 let registeredLinkProvider: { provideDocumentLinks: (doc: unknown, token: { isCancellationRequested: boolean }) => Promise<MockDocumentLink[]> } | undefined;
 
 const onDidChangeConfiguration = createEmitter<{ affectsConfiguration: (section: string) => boolean }>();
-const onDidChangeTextDocument = createEmitter<{ document: unknown }>();
+const onDidChangeTextDocument = createEmitter<{ document: unknown; contentChanges?: unknown[] }>();
 const onDidChangeNotebookDocument = createEmitter<{ notebook: unknown }>();
 const onDidCloseTextDocument = createEmitter<unknown>();
 const onDidCloseNotebookDocument = createEmitter<unknown>();
 const onDidChangeActiveTextEditor = createEmitter<unknown>();
+const onDidOpenTextDocument = createEmitter<unknown>();
+const onDidChangeTextEditorSelection = createEmitter<{ textEditor: unknown }>();
 const onDidChangeActiveNotebookEditor = createEmitter<unknown>();
 const onDidChangeVisibleTextEditors = createEmitter<unknown[]>();
 
@@ -160,6 +165,10 @@ const vscodeMock = {
         },
     },
     commands: {
+        registerCommand(command: string, handler: (...args: unknown[]) => unknown) {
+            commandHandlers.set(command, handler);
+            return new MockDisposable(() => commandHandlers.delete(command));
+        },
         async executeCommand(command: string, ...args: unknown[]) {
             executedCommands.push({ command, args });
             const handler = commandHandlers.get(command);
@@ -188,6 +197,7 @@ const vscodeMock = {
             return activeColorTheme;
         },
         onDidChangeActiveTextEditor: onDidChangeActiveTextEditor.event,
+        onDidChangeTextEditorSelection: onDidChangeTextEditorSelection.event,
         onDidChangeActiveNotebookEditor: onDidChangeActiveNotebookEditor.event,
         onDidChangeVisibleTextEditors: onDidChangeVisibleTextEditors.event,
         createTextEditorDecorationType() {
@@ -209,6 +219,7 @@ const vscodeMock = {
         },
         onDidChangeConfiguration: onDidChangeConfiguration.event,
         onDidChangeTextDocument: onDidChangeTextDocument.event,
+        onDidOpenTextDocument: onDidOpenTextDocument.event,
         onDidChangeNotebookDocument: onDidChangeNotebookDocument.event,
         onDidCloseTextDocument: onDidCloseTextDocument.event,
         onDidCloseNotebookDocument: onDidCloseNotebookDocument.event,
@@ -244,6 +255,7 @@ const { runFeature } = await import('../src/extension.ts');
 const { activate: activateAutoSave } = await import('../src/features/diff-safe-auto-save/index.ts');
 const { learnClassNames, readLogTail, selectPart } = await import('../src/features/markdown-editing/class-names.ts');
 const { readActiveTheme } = await import('../src/features/markdown-editing/theme.ts');
+const { registerBulletKeys } = await import('../src/features/markdown-editing/bullet-keys.ts');
 const { registerLinkText } = await import('../src/features/markdown-editing/links.ts');
 const { createFormulaCache, findFormulaRenderer } = await import('../src/features/markdown-editing/formula.ts');
 const { loadHighlighter } = await import('../src/features/markdown-editing/highlighter.ts');
@@ -271,6 +283,8 @@ function resetMockState() {
     onDidCloseTextDocument.clear();
     onDidCloseNotebookDocument.clear();
     onDidChangeActiveTextEditor.clear();
+    onDidOpenTextDocument.clear();
+    onDidChangeTextEditorSelection.clear();
     onDidChangeActiveNotebookEditor.clear();
     onDidChangeVisibleTextEditors.clear();
 }
@@ -703,4 +717,145 @@ test('styles clampInt and clampFloat validate bounds before flooring', () => {
     assert.equal(clampFloat(0.5, 12, 6, 128), 6);
     assert.equal(clampFloat(0, 12, 6, 128), 12);
     assert.equal(clampFloat(1.5, 0, 0, 256), 1.5);
+});
+
+test('Tab behind the marker of a bullet moves the bullet, and stays a plain Tab everywhere else', async () => {
+    resetMockState();
+    // Each cursor is a | in the text. A refused edit stands for a key that came in the meantime.
+    const pressTab = async (marked: string, { languageId = 'markdown', tabSize = 4, indentSize = 0, insertSpaces = true, refusals = 0, typeOn = (text: string) => `${text}x` } = {}) => {
+        const pieces = marked.split('|');
+        let text = pieces.join('');
+        const cursors = pieces.slice(0, -1).map((_piece, i) => pieces.slice(0, i + 1).join('').length);
+        const document = {
+            languageId,
+            get lineCount() {
+                return text.split('\n').length;
+            },
+            getText: () => text,
+            lineAt: (at: number | MockPosition) => {
+                const line = text.split('\n')[typeof at === 'number' ? at : at.line];
+                if (line === undefined) throw new Error('Illegal value for `line`');
+                return { text: line };
+            },
+            offsetAt: ({ line, character }: MockPosition) => text.split('\n').slice(0, line).join('\n').length + (line > 0 ? 1 : 0) + character,
+        };
+        const editor = {
+            document,
+            options: { tabSize, indentSize: indentSize || tabSize, insertSpaces },
+            selections: cursors.map((offset) => {
+                const before = text.slice(0, offset).split('\n');
+                return { isEmpty: true, active: new MockPosition(before.length - 1, before.at(-1)!.length) };
+            }),
+            edit: async (change: (builder: { insert: (at: MockPosition, added: string) => void }) => void) => {
+                const inserts: { offset: number; added: string }[] = [];
+                change({ insert: (at, added) => inserts.push({ offset: document.offsetAt(at), added }) });
+                if (refusals-- > 0) {
+                    text = typeOn(text);
+                    return false;
+                }
+                for (const { offset, added } of inserts.sort((a, b) => b.offset - a.offset)) text = text.slice(0, offset) + added + text.slice(offset);
+                return true;
+            },
+        };
+        activeTextEditor = editor;
+        executedCommands.length = 0;
+        const keys = registerBulletKeys();
+        const isOn = executedCommands.some(({ command, args }) => command === 'setContext' && args[1] === true);
+        await commandHandlers.get('ideCustomizations.markdownBullet.indent')!();
+        const isPlain = executedCommands.some(({ command }) => command === 'tab');
+        keys.dispose();
+        assert.equal(commandHandlers.size, 0);
+        assert.equal(onDidChangeTextEditorSelection.count(), 0);
+        if (isOn) assert.deepEqual(executedCommands.at(-1), { command: 'setContext', args: ['ideCustomizations.atMarkdownBullet', false] });
+        return isOn ? (isPlain ? 'plain' : text) : 'off';
+    };
+
+    assert.equal(await pressTab('- c. What?\n- |'), '- c. What?\n    - ');
+    assert.equal(await pressTab('- a\n    - |'), '- a\n        - ');
+    assert.equal(await pressTab('* a\n* |'), '* a\n    * ');
+    assert.equal(await pressTab('+ |text'), '    + text');
+    // The bullet goes to the next tab stop, not always four further.
+    assert.equal(await pressTab('- a\n  - |'), '- a\n    - ');
+    assert.equal(await pressTab('- a\n- |', { tabSize: 2 }), '- a\n  - ');
+    assert.equal(await pressTab('- a\n\t- |', { insertSpaces: false }), '- a\n\t\t- ');
+    assert.equal(await pressTab('- a\n\t- |', { tabSize: 8, indentSize: 4 }), '- a\n\t    - ');
+    // In a quote, the bullet moves and the > stays.
+    assert.equal(await pressTab('> - a\n> - |'), '> - a\n>   - ');
+    assert.equal(await pressTab('- |\n- b\n- |'), '    - \n- b\n    - ');
+    // Indented this far, a bullet reads as code, but it is still the bullet that moves.
+    assert.equal(await pressTab('    - |'), '        - ');
+    assert.equal(await pressTab('- a\n- |', { refusals: 2 }), '- a\n    - xx');
+    // Backspace took the bullet or its line away before it could move.
+    for (const rest of ['- a', '- a\n', '- a\ntext']) assert.equal(await pressTab('- a\n- |', { refusals: 1, typeOn: () => rest }), rest);
+
+    for (const text of ['-|', '```\n- |\n```', '```yaml\n- |', '$$\n- |\n$$', '$$\nx\n- |', '- |\n```\n- |\n```']) assert.equal(await pressTab(text), 'plain', text);
+    for (const text of ['- a|', '- a |', '-  |', '1. |', '- [ ] |', '|- ', '- |\ntext|', 'a - |', '|']) assert.equal(await pressTab(text), 'off', text);
+    assert.equal(await pressTab('- |', { languageId: 'yaml' }), 'off');
+});
+
+test('the bullet Tab shortcut follows the cursor, and an edit alone never turns it off', () => {
+    resetMockState();
+    let lines = [''];
+    const document = {
+        languageId: 'markdown',
+        get lineCount() {
+            return lines.length;
+        },
+        lineAt: (at: number | MockPosition) => {
+            const text = lines[typeof at === 'number' ? at : at.line];
+            if (text === undefined) throw new Error('Illegal value for `line`');
+            return { text };
+        },
+    };
+    const editor = { document, selections: [{ isEmpty: true, active: new MockPosition(0, 0) }] };
+    activeTextEditor = editor;
+    const keys = registerBulletKeys();
+    const isOn = () => executedCommands.filter(({ command }) => command === 'setContext').at(-1)?.args[1] ?? false;
+    const change = (next: string[], ...parts: { line: number; character: number; text: string }[]) => {
+        lines = next;
+        onDidChangeTextDocument.fire({ document, contentChanges: parts.map(({ line, character, text }) => ({ range: new MockRange(line, character, line, character), text })) });
+    };
+    const moveCursor = (line: number, character: number, isEmpty = true) => {
+        editor.selections = [{ isEmpty, active: new MockPosition(line, character) }];
+        onDidChangeTextEditorSelection.fire({ textEditor: editor });
+    };
+
+    assert.equal(isOn(), false);
+    // The typed dash is enough, before the news of the cursor.
+    change(['-'], { line: 0, character: 0, text: '-' });
+    assert.equal(isOn(), true);
+    moveCursor(0, 1);
+    change(['- '], { line: 0, character: 1, text: ' ' });
+    moveCursor(0, 2);
+    // Tab itself puts spaces in front of the dash, and the next Tab can come before the cursor.
+    change(['    - '], { line: 0, character: 0, text: '    ' });
+    assert.equal(isOn(), true);
+    moveCursor(0, 6);
+    change(['    - ', 'new'], { line: 1, character: 0, text: 'new' });
+    assert.equal(isOn(), true);
+    // The second part is on a line that the first one took away.
+    change(['    - '], { line: 0, character: 6, text: '' }, { line: 7, character: 0, text: 'x' });
+    assert.equal(isOn(), true);
+    // A letter behind the marker, a selection, and another file in front turn it off.
+    change(['    - a'], { line: 0, character: 6, text: 'a' });
+    moveCursor(0, 7);
+    assert.equal(isOn(), false);
+    moveCursor(0, 6);
+    assert.equal(isOn(), true);
+    moveCursor(0, 6, false);
+    assert.equal(isOn(), false);
+    // The language of the open file changes, which VS Code reports as a file that opens.
+    document.languageId = 'plaintext';
+    moveCursor(0, 6);
+    assert.equal(isOn(), false);
+    document.languageId = 'markdown';
+    onDidOpenTextDocument.fire(document);
+    assert.equal(isOn(), true);
+    activeTextEditor = undefined;
+    onDidChangeActiveTextEditor.fire(undefined);
+    assert.equal(isOn(), false);
+    keys.dispose();
+    assert.equal(onDidOpenTextDocument.count(), 0);
+    assert.equal(onDidChangeTextDocument.count(), 0);
+    assert.equal(onDidChangeActiveTextEditor.count(), 0);
 });

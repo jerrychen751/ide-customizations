@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerBulletKeys } from './bullet-keys.ts';
 import { type DecorationPart, learnClassNames, selectPart } from './class-names.ts';
 import { drawMarkup, type Drawing, type Renderers } from './draw.ts';
 import type { CodeHighlighter } from './highlighter.ts';
@@ -422,6 +423,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             ],
         }),
         registerLinkText(parseDocument),
+        registerBulletKeys(),
         tableKeys,
         vscode.window.onDidChangeVisibleTextEditors(() => {
             imageZones.invalidate();

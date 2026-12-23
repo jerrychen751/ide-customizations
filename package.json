@@ -639,6 +639,11 @@
         "mac": "cmd+u",
         "command": "ideCustomizations.markdownTable.undoCursor",
         "when": "editorTextFocus && ideCustomizations.inMarkdownTable"
+      },
+      {
+        "key": "tab",
+        "command": "ideCustomizations.markdownBullet.indent",
+        "when": "editorTextFocus && editorLangId == markdown && ideCustomizations.atMarkdownBullet && !ideCustomizations.inMarkdownTable && !editorReadonly && (!suggestWidgetVisible || !suggestWidgetHasFocusedSuggestion) && !inSnippetMode && !inlineSuggestionVisible && !inlineEditIsVisible && !antigravity.customCompletionShown && !editorTabMovesFocus"
       }
     ],
     "configuration": {
