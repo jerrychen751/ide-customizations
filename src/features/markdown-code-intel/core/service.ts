@@ -70,6 +70,8 @@ interface Server {
     // What was logged about it, to say it only once.
     notices: Set<string>;
     startFailure?: string;
+    lastUsedAt: number;
+    connectionEpoch: number;
 }
 
 // Keeps findings in lines that an edit did not touch where they belong, until the server has checked the new text.
@@ -103,6 +105,10 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
     const openFileCountMax = 8;
     const checkCountMax = 4;
     const crashCountMax = 3;
+    const pyrightServerCountMax = 3;
+    const blockCharLimit = 100_000;
+    const blockLineLimit = 2_000;
+    const pythonJoinedCharLimit = 200_000;
     // Also covers a server that hangs at the same block each time, which takes it half a minute.
     const crashWindowMilliseconds = 300_000;
     const retryMilliseconds = 60_000;
@@ -122,13 +128,14 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
         const key = `${kind}\n${interpreter ?? ''}`;
         let server = servers.get(key);
         if (!server) {
-            server = { kind, pythonPath: interpreter, name: kind, openPaths: new Set(), queue: new Set(), activeChecks: 0, crashTimes: [], notices: new Set() };
+            server = { kind, pythonPath: interpreter, name: kind, openPaths: new Set(), queue: new Set(), activeChecks: 0, crashTimes: [], notices: new Set(), lastUsedAt: Date.now(), connectionEpoch: 0 };
             servers.set(key, server);
         }
         return server;
     };
 
     const forgetConnection = (server: Server) => {
+        server.connectionEpoch++;
         delete server.connection;
         delete server.process;
         delete server.running;
@@ -191,15 +198,19 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
         }, milliseconds);
     };
 
-    const connect = async (server: Server): Promise<ServerConnection> => {
+    const connect = async (server: Server, epoch: number): Promise<ServerConnection> => {
         const setup = await findServer(server.kind);
         if (server.pythonPath !== undefined) server.name = `${server.kind} for ${server.pythonPath}`;
-        if (isStopped) throw new Error('Code intelligence has stopped.');
+        if (isStopped || server.connectionEpoch !== epoch) throw new Error('Code intelligence has stopped.');
         let started: ServerProcess | undefined;
         let connection: ServerConnection | undefined;
         const events: ConnectionEvents = {
             onStart: (process) => {
                 started = process;
+                if (isStopped || server.connectionEpoch !== epoch) {
+                    process.kill();
+                    return;
+                }
                 server.process = process;
                 processes.add(process);
             },
@@ -232,7 +243,10 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
             },
         };
         connection = await connectServer(server.kind, spawn, setup, events, server.pythonPath);
-        if (isStopped || !started || !processes.has(started)) throw new Error('It ended while starting.');
+        if (isStopped || !started || !processes.has(started) || server.connectionEpoch !== epoch) {
+            void connection.stop().catch(() => undefined);
+            throw new Error('It ended while starting.');
+        }
         server.running = connection;
         delete server.startFailure;
         log('info', `${server.name} started`);
@@ -242,12 +256,21 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
     // Starts the server when it is not running, and counts its idle time from now.
     const useServer = async (server: Server): Promise<ServerConnection> => {
         if (isStopped || server.retryTimer) throw new Error(`${server.name} is not available.`);
+        server.lastUsedAt = Date.now();
         if (!server.connection) {
-            const connection = connect(server);
+            if (server.kind === 'basedpyright') {
+                const activePyrights = [...servers.values()].filter((other) => other !== server && other.kind === 'basedpyright' && (other.connection || other.running));
+                if (activePyrights.length >= pyrightServerCountMax) {
+                    const oldestIdle = activePyrights.filter((other) => other.activeChecks === 0).sort((a, b) => a.lastUsedAt - b.lastUsedAt)[0];
+                    if (oldestIdle) void stopServer(oldestIdle);
+                }
+            }
+            const epoch = server.connectionEpoch;
+            const connection = connect(server, epoch);
             server.connection = connection;
             connection.catch((error: Error) => {
-                if (isStopped) return;
-                if (server.connection === connection) forgetConnection(server);
+                if (isStopped || server.connection !== connection) return;
+                forgetConnection(server);
                 // What a server wrote may have its process id or the time in it, which differ at every try.
                 const failure = error.message.replace(/0x[\da-f]+|\d+/gi, '');
                 if (server.startFailure !== failure) log('error', `${server.name}: ${error.message}`);
@@ -261,14 +284,14 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
         return connection;
     };
 
-    // Resolves once the server has checked the current text of the block.
-    const openInServer = async (tracked: TrackedDocument): Promise<ServerConnection> => {
-        const { server, path } = tracked;
+    // Opens the block in its server and holds activeChecks while run executes so LRU eviction cannot close it mid-request.
+    const withOpenDocument = async <T>(tracked: TrackedDocument, run?: (connection: ServerConnection) => Promise<T>): Promise<T | undefined> => {
+        const { server, path: filePath } = tracked;
         const connection = await useServer(server);
-        if (documentsByPath.get(path) !== tracked) throw new Error('The block is gone.');
+        if (documentsByPath.get(filePath) !== tracked) throw new Error('The block is gone.');
         const { text, extension } = tracked.document;
-        server.openPaths.delete(path);
-        server.openPaths.add(path);
+        server.openPaths.delete(filePath);
+        server.openPaths.add(filePath);
         tracked.activeChecks++;
         for (const other of server.openPaths) {
             if (server.openPaths.size <= openFileCountMax) break;
@@ -277,17 +300,21 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
             connection.close(other);
         }
         try {
-            await connection.check({ path, extension, text });
+            await connection.check({ path: filePath, extension, text });
             tracked.checkedText = text;
             // An edit that was undone during the check left nothing to check at that time.
             if (tracked.document.text !== text) {
                 server.queue.add(tracked);
                 runQueue(server);
             }
+            return run ? await run(connection) : undefined;
         } finally {
             tracked.activeChecks--;
         }
-        return connection;
+    };
+
+    const openInServer = async (tracked: TrackedDocument): Promise<void> => {
+        await withOpenDocument(tracked);
     };
 
     const removeDocument = ({ path, server }: TrackedDocument) => {
@@ -312,19 +339,34 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
             return;
         }
         const remaining = new Set(previous?.documents);
-        const wanted = buildVirtualDocuments(note.text, isPythonJoined).map((document) => ({ document, server: getServer(document.language, note.pythonPath) }));
+        const isWithinLimits = (document: VirtualDocument): boolean => {
+            const sourceLines = document.lines.filter(({ source }) => source !== undefined);
+            const charLimit = document.language === 'python' && isPythonJoined ? pythonJoinedCharLimit : blockCharLimit;
+            const sourceChars = sourceLines.reduce((sum, { text }) => sum + text.length + 1, 0);
+            if (sourceChars > charLimit) return false;
+            if (document.language !== 'python' && sourceLines.length > blockLineLimit) return false;
+            return true;
+        };
+        const wanted = buildVirtualDocuments(note.text, isPythonJoined)
+            .filter(isWithinLimits)
+            .map((document) => ({ document, server: getServer(document.language, note.pythonPath) }));
         const canReuse = (tracked: TrackedDocument, { document, server }: (typeof wanted)[number]) =>
             tracked.server === server && tracked.document.extension === document.extension && previous?.note.folder === note.folder;
         const take = (tracked: TrackedDocument | undefined) => {
             if (tracked) remaining.delete(tracked);
             return tracked;
         };
+        const fallbackFolder = typeof process === 'object' && process.platform === 'win32' ? 'C:\\no-folder' : '/no-folder';
+        const joinSnippetPath = (folder: string, name: string) => {
+            const sep = folder.includes('\\') && !folder.includes('/') ? '\\' : '/';
+            return `${folder.replace(/[/\\]+$/, '')}${sep}${name}`;
+        };
         // Blocks with the same text keep their results, also when a block was added above them. An edited block takes the place of what is left.
         const reused = wanted.map((each) => take([...remaining].find((tracked) => canReuse(tracked, each) && tracked.document.text === each.document.text)));
         const documents = wanted.map((each, i): TrackedDocument => {
             const tracked = reused[i] ?? take([...remaining].find((other) => canReuse(other, each)));
             // The other folder does not exist, and nothing is above it but the root.
-            if (!tracked) return { noteId: note.id, path: `${note.folder ?? '/no-folder'}/.md-snippet-${++fileCount}.${each.document.extension}`, ...each, activeChecks: 0 };
+            if (!tracked) return { noteId: note.id, path: joinSnippetPath(note.folder ?? fallbackFolder, `.md-snippet-${++fileCount}.${each.document.extension}`), ...each, activeChecks: 0 };
             tracked.document = each.document;
             return tracked;
         });
@@ -345,9 +387,15 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
             const virtual = toVirtualPosition(document, position);
             if (!virtual) continue;
             return tryWith(tracked, async () => {
-                const connection = await openInServer(tracked);
-                // After an edit, the position is no longer the one that was asked about.
-                return tracked.document === document ? run(tracked, connection, virtual) : null;
+                tracked.server.activeChecks++;
+                try {
+                    const result = await withOpenDocument(tracked, async (connection) =>
+                        // After an edit, the position is no longer the one that was asked about.
+                        (tracked.document === document ? run(tracked, connection, virtual) : null));
+                    return result ?? null;
+                } finally {
+                    tracked.server.activeChecks--;
+                }
             });
         }
         return null;
@@ -369,9 +417,9 @@ export function createCodeIntelService({ spawn, findServer, idleMilliseconds, is
             const range = hover.range && toNoteRange(document, hover.range);
             return { markdown: removeVirtualNames(hover.markdown), ...(range ? { range } : {}) };
         }),
-        findDefinitions: async (note, position) => (await ask(note, position, async ({ path }, connection, virtual) =>
-            (await connection.findDefinitions(path, virtual)).flatMap((definition) => {
-                if (!/\/\.md-snippet-\d+\.\w+$/.test(definition.path)) return [definition];
+        findDefinitions: async (note, position) => (await ask(note, position, async ({ path: filePath }, connection, virtual) =>
+            (await connection.findDefinitions(filePath, virtual)).flatMap((definition) => {
+                if (!/[/\\]\.md-snippet-\d+\.\w+$/.test(definition.path)) return [definition];
                 // clangd also finds the functions of other blocks, and remembers those of notes that were closed.
                 const target = notes.get(note.id)?.documents.find((each) => isSameSnippet(each.path, definition.path));
                 const range = target && toNoteRange(target.document, definition.range);

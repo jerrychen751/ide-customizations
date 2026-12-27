@@ -17,7 +17,7 @@ const FOLDER_PREFIX = 'code intel \u00e9\u2028#%25-';
 
 export const locateOptions = {
     configuredPaths: {},
-    env: { ...process.env, PATH: `${process.env.PATH}:/opt/homebrew/bin` },
+    env: { ...process.env, PATH: `${process.env.PATH ?? process.env.Path ?? ''}${path.delimiter}/opt/homebrew/bin` },
     homeFolder: homedir(),
     tsserverPaths: [],
     statSync,
@@ -124,7 +124,7 @@ export async function openRealFile(name: string, code: string) {
         await stop();
         throw error;
     }
-    const lines = code.split('\n').map((text, line) => ({ text, source: { block: 0, line, character: 0 } }));
+    const lines = code.split(/\r?\n/).map((text, line) => ({ text, source: { block: 0, line, character: 0 } }));
     const document: VirtualDocument = { language, extension, text: code, lines };
     return {
         findings: classifyFindings(document, found.findings).sort((a, b) => a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character),

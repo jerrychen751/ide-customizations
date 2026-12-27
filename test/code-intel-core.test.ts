@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { classifyFindings, type RawFinding, removeVirtualNames } from '../src/features/markdown-code-intel/core/classify.ts';
 import { findCodeBlocks } from '../src/features/markdown-code-intel/core/fences.ts';
 import { findProgram, locateServer } from '../src/features/markdown-code-intel/core/locate.ts';
+import { startServerProcess } from '../src/features/markdown-code-intel/core/process.ts';
+import { addOrigin, isSameSnippet, toFileUri, toPath } from '../src/features/markdown-code-intel/core/servers.ts';
+import { createCodeIntelService } from '../src/features/markdown-code-intel/core/service.ts';
 import { buildVirtualDocuments, toNotePosition, toNoteRange, toVirtualPosition, type VirtualDocument } from '../src/features/markdown-code-intel/core/virtual.ts';
 
 function buildOne(note: string): VirtualDocument {
@@ -17,7 +23,7 @@ function buildFenced(name: string, code: string): VirtualDocument {
 
 // The code as the server sees it, with "+" in front of each added line and the standard headers left out together with what keeps their names apart.
 function showLines({ lines }: VirtualDocument): string[] {
-    return lines.filter(({ source, text }) => source || !/^#(?:include|define|undef) /.test(text)).map(({ source, text }) => (source ? text : `+${text}`));
+    return lines.filter(({ source, text }) => source || !/^#(?:include|define|undef|if __has_include)\b|^#endif$/.test(text)).map(({ source, text }) => (source ? text : `+${text}`));
 }
 
 function report(code: string | undefined, line: number, from: number, to: number, changes: Partial<RawFinding> = {}): RawFinding {
@@ -210,7 +216,7 @@ test('adds the standard headers only to a block without an include', () => {
 test('lets a block of C use the names of the standard headers for something else', () => {
     const readNames = (name: string, code: string) => {
         const lines = buildFenced(name, code).lines.filter(({ source }) => !source).map(({ text }) => text);
-        const firstHeader = lines.findIndex((text) => text.startsWith('#include'));
+        const firstHeader = lines.findIndex((text) => text.startsWith('#include') || text.startsWith('#if __has_include'));
         const before = lines.slice(0, Math.max(firstHeader, 0)).map((text) => /^#define (\w+) __system_\1$/.exec(text)?.[1] ?? text);
         const behind = lines.slice(firstHeader).flatMap((text) => /^#undef (\w+)$/.exec(text)?.[1] ?? []);
         assert.deepEqual(behind.slice(0, before.length), before, code);
@@ -417,4 +423,79 @@ test('finds each server where it is installed', () => {
     assert.equal(findProgram('/gone/bin/python', { env: {}, statSync }), undefined);
     assert.equal(findProgram('python', { env: {}, statSync }), undefined);
     assert.equal(findProgram('python', { env: { PATH: '/locked/bin:/venv/bin' }, statSync }), '/venv/bin/python', 'a folder that cannot be read is skipped');
+
+    const locateLinux = (kind: Parameters<typeof locateServer>[0], files: string[], options: Partial<Parameters<typeof locateServer>[1]> = {}) =>
+        locateServer(kind, { configuredPaths: {}, env: { PATH: '/usr/local/bin:/usr/bin' }, homeFolder: '/home/u', tsserverPaths: [], platform: 'linux', statSync: (p) => ({ isFile: () => files.includes(p) }), ...options });
+    assert.equal(locateLinux('clangd', ['/usr/bin/clangd-18']).command, '/usr/bin/clangd-18');
+    assert.equal(locateLinux('clangd', ['/usr/lib/llvm-19/bin/clangd']).command, '/usr/lib/llvm-19/bin/clangd');
+    assert.equal(locateLinux('clangd', ['/usr/bin/clangd-18'], { configuredPaths: { clangd: 'clangd-18' } }).command, '/usr/bin/clangd-18');
+    assert.throws(() => locateLinux('clangd', []), /apt install clangd/);
+    assert.equal(locateLinux('tsserver', ['/usr/bin/node', '/usr/share/code/resources/app/extensions/node_modules/typescript/lib/tsserver.js']).args[0], '/usr/share/code/resources/app/extensions/node_modules/typescript/lib/tsserver.js');
+
+    const locateWin = (kind: Parameters<typeof locateServer>[0], files: string[], options: Partial<Parameters<typeof locateServer>[1]> = {}) =>
+        locateServer(kind, {
+            configuredPaths: {},
+            env: { Path: 'C:\\Tools;C:\\Program Files\\nodejs', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', APPDATA: 'C:\\Users\\u\\AppData\\Roaming', PATHEXT: '.EXE;.CMD' },
+            homeFolder: 'C:\\Users\\u',
+            tsserverPaths: [],
+            platform: 'win32',
+            statSync: (p) => ({ isFile: () => files.includes(p) }),
+            ...options,
+        });
+    assert.equal(locateWin('clangd', ['C:\\Program Files\\LLVM\\bin\\clangd.exe', 'C:\\Program Files\\LLVM\\bin\\clang.exe', 'C:\\Program Files\\LLVM\\bin\\clang++.exe']).command, 'C:\\Program Files\\LLVM\\bin\\clangd.exe');
+    assert.deepEqual(locateWin('clangd', ['C:\\Program Files\\LLVM\\bin\\clangd.exe', 'C:\\Program Files\\LLVM\\bin\\clang.exe']).compilers, { c: 'C:\\Program Files\\LLVM\\bin\\clang.exe', cpp: 'clang++' });
+    assert.equal(locateWin('basedpyright', ['C:\\Users\\u\\AppData\\Roaming\\npm\\basedpyright-langserver.cmd']).command, 'C:\\Users\\u\\AppData\\Roaming\\npm\\basedpyright-langserver.cmd');
+    assert.equal(locateWin('tsserver', ['C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\resources\\app\\extensions\\node_modules\\typescript\\lib\\tsserver.js']).args[0], 'C:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\resources\\app\\extensions\\node_modules\\typescript\\lib\\tsserver.js');
+    assert.throws(() => locateWin('clangd', []), /winget install LLVM\.LLVM/);
+});
+
+test('handles Windows URIs, paths, snippet matching, and origins safely', () => {
+    const winPath = 'C:\\Users\\a b\\.md-snippet-1.py';
+    assert.equal(toFileUri(winPath), 'file:///C:/Users/a%20b/.md-snippet-1.py');
+    assert.equal(toPath('file:///C:/Users/a%20b/.md-snippet-1.py'), winPath);
+    assert.equal(toPath('file:///bad%ZZ'), 'file:///bad%ZZ');
+    assert.equal(isSameSnippet('C:\\a\\.md-snippet-1.cpp', 'C:\\b\\.md-snippet-2.cpp'), false);
+    assert.equal(isSameSnippet('C:\\a\\.md-snippet-1.cpp', 'D:\\b\\.md-snippet-1.cpp'), true);
+    assert.match(addOrigin({ markdown: 'x' }, 'C:\\a\\.md-snippet-1.py', [{ path: 'C:\\Python312\\Lib\\site-packages\\numpy\\__init__.py', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } }]).markdown, /provided by `numpy`/);
+    assert.equal(removeVirtualNames('bad (at C:\\Users\\u\\.md-snippet-1.ts:1:2)'), 'bad (at C:\\Users\\u\\.md-snippet-1.ts:1:2)');
+    assert.equal(removeVirtualNames('bad (x at C:\\Users\\u\\.md-snippet-1.ts:1:2)'), 'bad (x)');
+});
+
+test('guards synthetic headers, regex metacharacters, oversized LSP frames, and huge blocks', async () => {
+    const cDoc = buildFenced('c', 'printf("hi");');
+    assert(cDoc.text.includes('#if __has_include(<unistd.h>)'));
+    assert.deepEqual(toNotePosition(cDoc, toVirtualPosition(cDoc, { line: 1, character: 2 })!), { line: 1, character: 2 });
+
+    const weirdDoc = buildFenced('c', 'foo(bar)[1];');
+    assert.doesNotThrow(() => classifyFindings(weirdDoc, [report('-Wimplicit-function-declaration', weirdDoc.wrapperStart!, 0, 9)]));
+
+    for (const badHeader of ['X-Content-Length: 2\r\n\r\n{}', 'Content-Length: 999999999\r\n\r\n{}']) {
+        const stdout = new PassThrough();
+        const stdin = new PassThrough();
+        const stderr = new PassThrough();
+        const fakeChild = Object.assign(new EventEmitter(), { pid: undefined, stdout, stdin, stderr, kill: () => true }) as unknown as ChildProcess;
+        let exitReason = '';
+        const proc = startServerProcess(() => fakeChild, { command: 'fake', args: [], env: {} }, () => undefined, (reason) => { exitReason = reason; });
+        stdout.write(Buffer.from(badHeader, 'utf8'));
+        fakeChild.emit('exit', 1, null);
+        await proc.exited;
+        assert.match(exitReason, /without a length|oversized/);
+    }
+
+    let spawnCount = 0;
+    const service = createCodeIntelService({
+        spawn: () => {
+            spawnCount++;
+            throw new Error('should not spawn for oversized block');
+        },
+        findServer: async () => ({ command: 'fake', args: [], env: {} }),
+        idleMilliseconds: 60_000,
+        isPythonJoined: true,
+        log: () => undefined,
+        onFindingsChanged: () => undefined,
+    });
+    const hugeBlock = `\`\`\`ts\n${'const a = 1;\n'.repeat(2500)}\`\`\``;
+    service.updateNote({ id: 'huge.md', text: hugeBlock });
+    assert.equal(spawnCount, 0);
+    await service.stop();
 });

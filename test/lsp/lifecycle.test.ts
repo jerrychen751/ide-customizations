@@ -622,8 +622,21 @@ test('goes on when the editor fails to show findings', async (t) => {
 });
 
 test('passes on what a server says about its own settings, once', async (t) => {
-    const clangd = await start(t, { findServer: async (kind) => locateServer(kind, { ...locateOptions, env: { ...process.env, HOME: clangd.folder } }) });
-    const settings = path.join(clangd.folder, 'Library/Preferences/clangd');
+    const clangd = await start(t, {
+        findServer: async (kind) => locateServer(kind, {
+            ...locateOptions,
+            env: process.platform === 'linux'
+                ? { ...process.env, HOME: clangd.folder, XDG_CONFIG_HOME: path.join(clangd.folder, '.config') }
+                : process.platform === 'win32'
+                    ? { ...process.env, USERPROFILE: clangd.folder, LOCALAPPDATA: path.join(clangd.folder, 'AppData', 'Local') }
+                    : { ...process.env, HOME: clangd.folder },
+        }),
+    });
+    const settings = process.platform === 'darwin'
+        ? path.join(clangd.folder, 'Library/Preferences/clangd')
+        : process.platform === 'win32'
+            ? path.join(clangd.folder, 'AppData/Local/clangd')
+            : path.join(clangd.folder, '.config/clangd');
     await mkdir(settings, { recursive: true });
     await writeFile(path.join(settings, 'config.yaml'), 'CompileFlag:\n  Add: [-DX]\n');
     await clangd.check('```c\nint x;\n```\n```c\nint y;\n```');

@@ -26,5 +26,5 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const body = command === 'quickinfo' ? { kind: 'const', displayString: `${openFiles.size} open, at most ${openCountMax}, opened ${openedCount}`, documentation: '', tags: [], start: place, end: place }
         : command === 'semanticDiagnosticsSync' ? [{ start: place, end: place, text: 'A finding.', code: 1, category: 'error' }] : [];
     const message = JSON.stringify({ type: 'response', request_seq: seq, success: !isRefused, ...(isRefused ? { message: `${command} was refused.` } : { body }) });
-    process.stdout.write(`Content-Length: ${message.length}\r\n\r\n${message}`);
+    process.stdout.write(`Content-Length: ${Buffer.byteLength(message, 'utf8')}\r\n\r\n${message}`);
 });

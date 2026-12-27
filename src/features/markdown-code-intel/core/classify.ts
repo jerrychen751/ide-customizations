@@ -164,7 +164,8 @@ function isNoMistake(document: VirtualDocument, finding: RawFinding, { unclosedB
     // The snippet has a type of its own with the name of one in a header, which it may well pass to a function of that header.
     if (message.includes(SYSTEM_PREFIX) && !UNKNOWN_NAME_CODES.has(code)) return true;
     // A header can have a function with the name of that type, such as stat, which the snippet then lacks.
-    if (code === '-Wimplicit-function-declaration' && new RegExp(`^#define (\\w+) ${SYSTEM_PREFIX}\\1$[^]*\\bstruct\\s+${getText(document, range)}\\s*[{;]`, 'm').test(document.text)) return true;
+    const implicitName = code === '-Wimplicit-function-declaration' ? getText(document, range) : '';
+    if (/^\w+$/.test(implicitName) && new RegExp(`^#define (\\w+) ${SYSTEM_PREFIX}\\1$[^]*\\bstruct\\s+${implicitName}\\s*[{;]`, 'm').test(document.text)) return true;
     // Code that is not shown may use the outermost names, unless the snippet is a whole program.
     if (/^-Wunused-(?:(?:but-set-|const-)?variable|but-set-global|local-typedef|function)$/.test(code) && !/\bmain\s*\(/.test(document.text) && (code === '-Wunused-function' || isOutermost(document, range.start))) return true;
     // An excerpt of a function body may also return in TypeScript, and return or await in Python.
@@ -233,7 +234,7 @@ function isNoMistake(document: VirtualDocument, finding: RawFinding, { unclosedB
 
 // Takes out the names that exist only in the virtual file. clangd names the function around a variable in a comment line of its own, and tells where a type without a name is, which never goes beyond the code that the name stands in.
 export function removeVirtualNames(text: string): string {
-    return text.replace(new RegExp(`^// In ${WRAPPER_NAME}\n`, 'gm'), '').replaceAll(`'${WRAPPER_NAME}'`, 'this code block').replaceAll(WRAPPER_NAME, 'this code block').replaceAll(SYSTEM_PREFIX, '').replace(/ at \/[^\n`]*?\/\.md-snippet-\d+\.\w+:\d+:\d+(?=\))/g, '');
+    return text.replace(new RegExp(`^// In ${WRAPPER_NAME}\n`, 'gm'), '').replaceAll(`'${WRAPPER_NAME}'`, 'this code block').replaceAll(WRAPPER_NAME, 'this code block').replaceAll(SYSTEM_PREFIX, '').replace(/ at (?:\/|[A-Za-z]:[/\\])[^\n`]*?[/\\]\.md-snippet-\d+\.\w+:\d+:\d+(?=\))/g, '');
 }
 
 export function classifyFindings(document: VirtualDocument, raw: RawFinding[]): Finding[] {

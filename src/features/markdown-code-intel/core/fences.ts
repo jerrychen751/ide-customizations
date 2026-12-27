@@ -121,7 +121,7 @@ function stripLines(lines: SourceLine[]): SourceLine[] {
 // Finds the closed code blocks in one of the supported languages. A block that is still missing its closing fence would take in the rest of the note, so it is left out.
 export function findCodeBlocks(note: string): CodeBlock[] {
     const blocks: CodeBlock[] = [];
-    const noteLines = note.split(/\r\n|\n|\r/);
+    const noteLines = note.split(/\r?\n/);
     let open: (OpenFence & { lines: SourceLine[] }) | undefined;
     let isInComment = false;
     const close = () => {

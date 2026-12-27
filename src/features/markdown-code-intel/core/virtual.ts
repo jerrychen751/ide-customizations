@@ -34,7 +34,9 @@ export const SYSTEM_PREFIX = '__system_';
 
 // Blocks without any #include are excerpts that take these for granted. Without them every printf and std::vector would count as unknown.
 const HEADERS_C = ['arpa/inet', 'assert', 'ctype', 'dirent', 'errno', 'fcntl', 'float', 'inttypes', 'limits', 'math', 'netdb', 'poll', 'pthread', 'semaphore', 'signal', 'stdarg', 'stdatomic', 'stdbool', 'stddef', 'stdint', 'stdio', 'stdlib', 'string', 'sys/mman', 'sys/socket', 'sys/stat', 'sys/time', 'sys/types', 'sys/wait', 'time', 'unistd'];
+const OPTIONAL_HEADERS_C = new Set(['arpa/inet.h', 'dirent.h', 'netdb.h', 'poll.h', 'pthread.h', 'semaphore.h', 'sys/mman.h', 'sys/socket.h', 'sys/time.h', 'sys/wait.h', 'unistd.h']);
 const HEADERS_CPP = ['algorithm', 'any', 'array', 'atomic', 'barrier', 'bit', 'bitset', 'cassert', 'cctype', 'cerrno', 'cfloat', 'charconv', 'chrono', 'climits', 'cmath', 'compare', 'complex', 'concepts', 'condition_variable', 'coroutine', 'csignal', 'cstdarg', 'cstddef', 'cstdint', 'cstdio', 'cstdlib', 'cstring', 'ctime', 'deque', 'exception', 'expected', 'filesystem', 'format', 'fstream', 'functional', 'future', 'initializer_list', 'iomanip', 'iostream', 'iterator', 'latch', 'limits', 'list', 'map', 'memory', 'mutex', 'new', 'numbers', 'numeric', 'optional', 'print', 'queue', 'random', 'ranges', 'ratio', 'regex', 'semaphore', 'set', 'shared_mutex', 'source_location', 'span', 'sstream', 'stack', 'stdexcept', 'string', 'string_view', 'system_error', 'thread', 'tuple', 'type_traits', 'typeinfo', 'unordered_map', 'unordered_set', 'utility', 'variant', 'vector'];
+const OPTIONAL_HEADERS_CPP = new Set(['expected', 'print']);
 
 // Replaces comments, strings, and character literals with spaces of the same length, so that brackets and semicolons can be counted. A quote mark inside a number, as in 1'000, is no literal.
 export function blankLiterals(code: string): string {
@@ -294,9 +296,12 @@ function buildNativeDocument(block: CodeBlock): VirtualDocument {
         const needsCpp = language === 'cpp' || (language === 'cuda' && /\bstd\b/.test(blanked));
         // The headers are not in the snippet, so it may use their names for something else. C++ has most of them in a namespace.
         const ownNames = new Set(language === 'c' ? findOwnNames(blanked) : []);
+        const optionalHeaders = needsCpp ? OPTIONAL_HEADERS_CPP : OPTIONAL_HEADERS_C;
+        const headers = (needsCpp ? HEADERS_CPP : HEADERS_C.map((name) => `${name}.h`)).flatMap((name) =>
+            (optionalHeaders.has(name) ? [`#if __has_include(<${name}>)`, `#include <${name}>`, '#endif'] : [`#include <${name}>`]));
         added.push(
             ...[...ownNames].map((name) => `#define ${name} ${SYSTEM_PREFIX}${name}`),
-            ...(needsCpp ? HEADERS_CPP : HEADERS_C.map((name) => `${name}.h`)).map((name) => `#include <${name}>`),
+            ...headers,
             ...new Set([...ownNames, ...findPlainNames(blanked, language)].map((name) => `#undef ${name}`)),
         );
     }
