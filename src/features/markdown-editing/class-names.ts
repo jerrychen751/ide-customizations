@@ -44,12 +44,15 @@ async function learnPrefix(logFolder: vscode.Uri, signal?: AbortSignal): Promise
         });
     }
     if (signal?.aborted) return false;
-    if (vscode.env.logLevel === vscode.LogLevel.Off || vscode.env.logLevel > vscode.LogLevel.Warning) return true;
-    const file = vscode.Uri.joinPath(logFolder, '..', 'exthost.log').fsPath;
+    if (logFolder.scheme !== 'file' || vscode.env.logLevel === vscode.LogLevel.Off || vscode.env.logLevel > vscode.LogLevel.Warning) return true;
+    const candidates = [
+        vscode.Uri.joinPath(logFolder, '..', 'exthost.log').fsPath,
+        vscode.Uri.joinPath(logFolder, '..', 'remoteexthost.log').fsPath,
+    ];
     const type = vscode.window.createTextEditorDecorationType({});
     type.dispose();
     // What the extensions wrote before they started anew can name the same key with another number.
-    const startOffset = await stat(file).then((info) => info.size, () => 0);
+    const startOffsets = await Promise.all(candidates.map((file) => stat(file).then((info) => info.size, () => 0)));
     const escapedKey = type.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const pattern = new RegExp(`\\b\\d+-(?=${escapedKey}\\b)`);
     for (let i = 0; i < 50 && !prefix && !signal?.aborted; i++) {
@@ -57,7 +60,9 @@ async function learnPrefix(logFolder: vscode.Uri, signal?: AbortSignal): Promise
         if (i % 10 === 0) vscode.window.visibleTextEditors[0]?.setDecorations(type, [new vscode.Range(0, 0, 0, 0)]);
         await waitAbortable(10, signal);
         if (signal?.aborted) return false;
-        prefix = pattern.exec(await readLogTail(file, startOffset))?.[0];
+        for (let j = 0; j < candidates.length && !prefix; j++) {
+            prefix = pattern.exec(await readLogTail(candidates[j], startOffsets[j]))?.[0];
+        }
     }
     return Boolean(prefix);
 }

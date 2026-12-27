@@ -3,13 +3,21 @@ import * as vscode from 'vscode';
 import { markdownParser } from './syntax.ts';
 import { countColumns } from './table-layout.ts';
 
+export function normalizeIndentOptions(options: vscode.TextEditorOptions): { tabSize: number; indentSize: number; insertSpaces: boolean } {
+    const rawTab = options.tabSize;
+    const tabSize = typeof rawTab === 'number' && Number.isFinite(rawTab) && rawTab >= 1 ? Math.min(32, Math.floor(rawTab)) : 4;
+    const rawIndent = options.indentSize;
+    const indentSize = typeof rawIndent === 'number' && Number.isFinite(rawIndent) && rawIndent >= 1 ? Math.min(32, Math.floor(rawIndent)) : tabSize;
+    return { tabSize, indentSize, insertSpaces: options.insertSpaces !== false };
+}
+
 // Tab right behind the marker of a bullet moves the bullet, as it does with the cursor in front of the marker. The shortcut in package.json is on while the cursor is at a marker.
 export function registerBulletKeys(): vscode.Disposable {
     let isAtBullet = false;
     const setContext = (isOn: boolean) => {
         if (isOn === isAtBullet) return;
         isAtBullet = isOn;
-        void vscode.commands.executeCommand('setContext', 'ideCustomizations.atMarkdownBullet', isOn);
+        void Promise.resolve(vscode.commands.executeCommand('setContext', 'ideCustomizations.atMarkdownBullet', isOn)).catch(() => undefined);
     };
 
     // The marker counts without its space too. VS Code hears of the context a moment after a key, and a fast Tab would come before that if it began with the space.
@@ -32,7 +40,7 @@ export function registerBulletKeys(): vscode.Disposable {
             await vscode.commands.executeCommand('tab');
             return;
         }
-        const { tabSize, indentSize, insertSpaces } = editor.options as { tabSize: number; indentSize: number; insertSpaces: boolean };
+        const { tabSize, indentSize, insertSpaces } = normalizeIndentOptions(editor.options);
         // VS Code refuses an edit when the user typed on in the meantime. Text behind the marker does not matter to the bullet, so the same edit still fits. When a key took the bullet away from its line, nothing moves.
         for (let attempt = 0; attempt < 5; attempt++) {
             if (!selections.every(({ active: { line } }) => line < document.lineCount && /^[ \t>]*[-*+] /.test(document.lineAt(line).text))) return;

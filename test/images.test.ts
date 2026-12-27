@@ -69,9 +69,10 @@ class MockUri {
         return new MockUri(`file://${filePath}`, 'file', filePath);
     }
     static joinPath(base: MockUri, ...parts: string[]): MockUri {
-        const segments = base.path.split('/').filter(Boolean);
+        const normalizedBase = base.path.replaceAll('\\', '/');
+        const segments = normalizedBase.split('/').filter(Boolean);
         for (const part of parts) {
-            for (const segment of part.split('/')) {
+            for (const segment of part.replaceAll('\\', '/').split('/')) {
                 if (!segment || segment === '.') continue;
                 if (segment === '..') segments.pop();
                 else segments.push(segment);
@@ -159,7 +160,7 @@ const vscodeMock = {
             const css = typeof (options as { textDecoration?: string }).textDecoration === 'string'
                 ? (options as { textDecoration: string }).textDecoration
                 : '';
-            if (css.includes('aria-label="ide-customizations-image:')) events.push(`css:${css}`);
+            if (css.includes('max-height:')) events.push(`css:${css}`);
             return {
                 key: `mock-${createdDecorationTypes.length}`,
                 dispose() {
@@ -207,7 +208,9 @@ const vscodeMock = {
             };
         },
     },
+    env: { appName: 'Antigravity IDE' },
     workspace: {
+        isTrusted: true,
         get textDocuments() {
             return openTextDocuments;
         },
@@ -391,7 +394,7 @@ test('createImageLocator reads head-only local files, bumps revision on edit, ev
         await mkdir(dirPngPath);
 
         let foundCalls = 0;
-        const locator = createImageLocator(() => { foundCalls++; });
+        const locator = createImageLocator(() => { foundCalls++; }, { resolveHost: () => ['93.184.216.34'] });
         const doc = { uri: MockUri.file(join(tempDir, 'doc.md')) } as never;
 
         try {
@@ -476,7 +479,7 @@ test('createImageLocator reads head-only local files, bumps revision on edit, ev
         let capturedSignal: AbortSignal | undefined;
         let resolveFetch: ((response: Response) => void) | undefined;
         let postDisposeCalls = 0;
-        const abortLocator = createImageLocator(() => { postDisposeCalls++; });
+        const abortLocator = createImageLocator(() => { postDisposeCalls++; }, { resolveHost: () => ['93.184.216.34'] });
         globalThis.fetch = ((_url: unknown, init?: RequestInit) => {
             capturedSignal = init?.signal ?? undefined;
             return new Promise<Response>((resolve) => {
@@ -484,6 +487,7 @@ test('createImageLocator reads head-only local files, bumps revision on edit, ev
             });
         }) as typeof fetch;
         assert.equal(abortLocator.locate(doc, 'https://example.com/slow.png'), undefined);
+        await waitForCondition(() => capturedSignal !== undefined);
         assert.ok(capturedSignal);
         assert.equal(capturedSignal.aborted, false);
         abortLocator.dispose();
@@ -794,7 +798,7 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         assert.notEqual(createIndex, -1);
         assert.ok(cssIndex < createIndex);
         assert.ok(events[cssIndex].includes('max-height: 600px !important;'));
-        assert.ok(events[cssIndex].includes('.zone-widget:has(.review-comment[aria-label^="ide-customizations-image:"]) .review-comment[aria-label="ide-customizations-image:'));
+        assert.ok(events[cssIndex].includes('.zone-widget:has(.review-comment[aria-label^="ide-customizations-image:"]) .review-comment[aria-label^="ide-customizations-image:'));
 
         const allCss = createdDecorationTypes.map(({ options }) => (options as { textDecoration?: string }).textDecoration ?? '');
         const baseCss = allCss.find((css) => css.includes('anchor-name: --ide-img-zone'));
@@ -802,7 +806,7 @@ test('createImageZones injects CSS before thread creation, aligns with fixed anc
         assert.ok(baseCss?.includes('left: anchor(--ide-img-margin right, 0px) !important;'));
         assert.ok(baseCss?.includes('top: anchor(--ide-img-zone top) !important;'));
         assert.ok(baseCss?.includes('height: anchor-size(--ide-img-zone height, auto) !important;'));
-        assert.ok(baseCss?.includes('.monaco-workbench:has(.review-widget > .head .action-label[aria-label="Edit Markdown Image"]:hover) .workbench-hover-container:not(&) { display: none !important; }'));
+        assert.ok(baseCss?.includes('.monaco-workbench:has(.review-widget > .head .action-label[aria-label^="Edit Markdown Image"]:hover) .workbench-hover-container:not(&) { display: none !important; }'));
         assert.ok(!baseCss?.includes('.review-comment:not(&) { background: transparent !important; border: none !important; box-shadow: none !important; margin: 0 !important;'));
 
         const gutterCss = allCss.find((css) => css.includes('comment-thread-bar'));
@@ -967,8 +971,9 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
         const threadA = controller.threads[startThreadCount];
         assert.equal(threadA.disposed, false);
         const keyA = (threadA.comments[0] as { author: { name: string } }).author.name;
-        const expectedComp = process.platform === 'darwin' ? 35 : 32;
-        assert.equal(keyA, `ide-customizations-image:s-400x200-w400-m600-i4-f12-c${expectedComp}`);
+        const expectedFont = process.platform === 'darwin' ? 12 : 14;
+        const expectedComp = process.platform === 'darwin' ? 35 : 37;
+        assert.equal(keyA, `ide-customizations-image:s-400x200-w400-m600-i4-f${expectedFont}-c${expectedComp};`);
 
         // Switch from Tab A to Tab B (Tab A remains open in background) -> Tab A thread stays alive, switching back creates 0 new threads.
         visibleTextEditors[0] = editorB;
@@ -1056,5 +1061,106 @@ test('createImageZones retains background tabs up to LRU limit, cleans up on clo
         showTextDocumentImpl = undefined;
         visibleTextEditors.length = 0;
         openTextDocuments.length = 0;
+    }
+});
+
+test('createImageLocator blocks SSRF, untrusted remote fetches, untrusted local path traversal, huge BMP dimensions, and escapes local parentheses', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'ide-customizations-sec-'));
+    const subDir = join(tempDir, 'sub');
+    const originalFetch = globalThis.fetch;
+    try {
+        await mkdir(subDir, { recursive: true });
+        await writeFile(join(tempDir, 'secret.png'), makePng(20, 20));
+        await writeFile(join(subDir, 'diagram (1).png'), makePng(120, 60));
+        await writeFile(join(subDir, 'nested.png'), makePng(30, 30));
+
+        let fetchCount = 0;
+        const locator = createImageLocator(() => undefined, {
+            resolveHost: (host) => (host === 'private.example' ? ['10.0.0.5'] : host === 'public.example' ? ['93.184.216.34'] : []),
+        });
+        const doc = { uri: MockUri.file(join(subDir, 'note.md')) } as never;
+
+        // Direct loopback, metadata, private IPs, and .local hosts are blocked before fetch.
+        globalThis.fetch = (async () => {
+            fetchCount++;
+            return new Response(new Uint8Array(makePng(10, 10)), { status: 200, headers: { 'content-type': 'image/png' } });
+        }) as typeof fetch;
+        for (const blocked of [
+            'https://localhost/a.png',
+            'https://127.0.0.1/a.png',
+            'https://169.254.169.254/latest/meta-data/',
+            'https://10.0.0.1/a.png',
+            'https://[::1]/a.png',
+            'https://[::ffff:127.0.0.1]/a.png',
+            'https://printer.local/a.png',
+            'https://private.example/a.png',
+        ]) {
+            locator.locate(doc, blocked);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(fetchCount, 0);
+
+        // Redirect from a public HTTPS host to loopback is rejected.
+        globalThis.fetch = (async (url: unknown) => {
+            if (String(url).includes('public.example')) return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8080/admin' } });
+            fetchCount++;
+            return new Response(new Uint8Array(makePng(10, 10)), { status: 200, headers: { 'content-type': 'image/png' } });
+        }) as typeof fetch;
+        locator.locate(doc, 'https://public.example/redirect.png');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(fetchCount, 0);
+
+        // Unverified application/octet-stream without image magic bytes is not cached.
+        globalThis.fetch = (async () => new Response(Buffer.from('not-an-image-body'), { status: 200, headers: { 'content-type': 'application/octet-stream' } })) as typeof fetch;
+        locator.locate(doc, 'https://public.example/not-image.bin');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(locator.locate(doc, 'https://public.example/not-image.bin'), undefined);
+
+        // remoteImages: 'off' blocks remote fetches even in trusted workspaces.
+        configStore.set('ideCustomizations.markdownEditing', { remoteImages: 'off' });
+        globalThis.fetch = (async () => {
+            fetchCount++;
+            return new Response(new Uint8Array(makePng(10, 10)), { status: 200, headers: { 'content-type': 'image/png' } });
+        }) as typeof fetch;
+        locator.locate(doc, 'https://public.example/disabled.png');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(fetchCount, 0);
+        configStore.delete('ideCustomizations.markdownEditing');
+
+        // Untrusted workspace blocks remote fetches and ../ traversal outside workspace root.
+        vscodeMock.workspace.isTrusted = false;
+        locator.locate(doc, 'https://public.example/untrusted.png');
+        assert.equal(locator.locate(doc, '../secret.png'), undefined);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(fetchCount, 0);
+        assert.equal(locator.locate(doc, '../secret.png'), undefined);
+        vscodeMock.workspace.isTrusted = true;
+
+        // Parentheses in local filenames are escaped in uri so hover Markdown stays intact; relative Windows backslashes resolve.
+        let localFound = 0;
+        const localLocator = createImageLocator(() => { localFound++; });
+        localLocator.locate(doc, 'diagram (1).png');
+        localLocator.locate(doc, '.\\nested.png');
+        await waitForCondition(() => localFound >= 2);
+        const withParens = localLocator.locate(doc, 'diagram (1).png');
+        assert.ok(withParens);
+        assert.ok(!withParens.uri.includes('(') && !withParens.uri.includes(')'));
+        assert.deepEqual(localLocator.locate(doc, '.\\nested.png')?.size, { width: 30, height: 30 });
+        assert.equal(localLocator.locate(doc, 'C:\\secret\\a.png'), undefined);
+
+        // Crafted BMP header with huge dimensions is rejected.
+        const hugeBmp = Buffer.alloc(26);
+        hugeBmp.write('BM', 0, 'latin1');
+        hugeBmp.writeInt32LE(1_000_000, 18);
+        hugeBmp.writeInt32LE(1_000_000, 22);
+        assert.equal(readImageSize(hugeBmp), undefined);
+
+        locator.dispose();
+        localLocator.dispose();
+    } finally {
+        vscodeMock.workspace.isTrusted = true;
+        configStore.delete('ideCustomizations.markdownEditing');
+        globalThis.fetch = originalFetch;
+        await rm(tempDir, { recursive: true, force: true });
     }
 });

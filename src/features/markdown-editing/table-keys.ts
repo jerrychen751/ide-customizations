@@ -184,7 +184,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         // Showing a range of several lines would scroll a wide table back to its left end, and this command only scrolls up and down.
         for (const offset of [rows[place.row - 1]?.to, rows[place.row + 1]?.from]) {
             if (offset === undefined || isInView(editor, offset)) continue;
-            void vscode.commands.executeCommand('revealLine', { lineNumber: document.positionAt(offset).line });
+            void Promise.resolve(vscode.commands.executeCommand('revealLine', { lineNumber: document.positionAt(offset).line })).catch(() => undefined);
         }
         revealPlace(editor, selection.active);
     };
@@ -247,7 +247,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             }
             // VS Code undoes what is typed in one go together. Its own moves of the cursor end that, but setting the selections does not. This move does not scroll (2), because the place behind a link is far to the left until the row is drawn with the cursor in it.
             const { line, character } = toPosition(wanted.selections[0].active);
-            if (wanted.isOwnStep) void vscode.commands.executeCommand('_moveTo', { position: { lineNumber: line + 1, column: character + 1 }, revealType: 2 });
+            if (wanted.isOwnStep) void Promise.resolve(vscode.commands.executeCommand('_moveTo', { position: { lineNumber: line + 1, column: character + 1 }, revealType: 2 })).catch(() => undefined);
             placed = wanted.selections.map(({ anchor, active }) => new vscode.Selection(toPosition(anchor), toPosition(active)));
             editor.selections = placed;
             landings.push(...placed.map(({ start, end }) => ({ from: document.offsetAt(start), to: document.offsetAt(end) })));
@@ -715,7 +715,9 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             plan ??= planChanges(selections, ({ from, to: last, activePlace: place, isSpanning: isWide }) => {
                 if (isWide) return fitEdit(text, tables, { from, to: last, text: '' });
                 // Outside of a table a step can cross the end of a line.
-                const line = place?.cell ?? { from: Math.max(0, text.lastIndexOf('\n', from - 1) - 1), to: text.indexOf('\n', from) + 1 || text.length };
+                const prevNl = text.lastIndexOf('\n', from - 1);
+                const prevLineEnd = prevNl > 0 && text[prevNl - 1] === '\r' ? prevNl - 1 : Math.max(0, prevNl);
+                const line = place?.cell ?? { from: prevLineEnd, to: text.indexOf('\n', from) + 1 || text.length };
                 const span = isForward ? { from, to: Math.max(line.to, from) } : { from: Math.min(line.from, from), to: from };
                 // At the edge of the text of a cell there is nothing of the cell left to delete, and the pipe stays.
                 const reach = from < last ? last : to === 'start' ? span.from : to === 'end' ? span.to : span.from === span.to ? from : stepInText(text, span, from, isForward, to.startsWith('word'));
@@ -786,7 +788,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
     const paste = async () => {
         await arrival;
         const pasted = contexts.get('inMarkdownTable') ? await vscode.env.clipboard.readText() : '';
-        const isDone = pasted !== '' && await perform((text, selections, tables) => {
+        const isDone = pasted !== '' && pasted.length <= 512_000 && await perform((text, selections, tables) => {
             // VS Code pastes what fits in a cell as it is, and it knows how to paste a picture or a link.
             const isPlain = !selections.some(({ isSpanning }) => isSpanning) && !/[\n|\t]/.test(pasted);
             return isPlain ? undefined : { ...planPaste(text, selections, tables, pasted), isOwnStep: true };
@@ -1158,7 +1160,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
         for (const [name, isOn] of Object.entries({ inMarkdownTable: Boolean(selections), nextToMarkdownTable: Boolean(isNextToTable) })) {
             if ((contexts.get(name) ?? false) === isOn) continue;
             contexts.set(name, isOn);
-            void vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, isOn);
+            void Promise.resolve(vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, isOn)).catch(() => undefined);
         }
     };
 
@@ -1245,7 +1247,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             } else if (unsure?.event.document === document && document.isDirty && !target) repairTables(unsure.event, unsure.before);
             unsure = isText && !target && !document.isDirty ? { event, before: settled } : undefined;
             if (!isText) return;
-            if (reason !== undefined && halves?.document === document && halves.texts.includes(document.getText())) void vscode.commands.executeCommand(reason === vscode.TextDocumentChangeReason.Undo ? 'undo' : 'redo');
+            if (reason !== undefined && halves?.document === document && halves.texts.includes(document.getText())) void Promise.resolve(vscode.commands.executeCommand(reason === vscode.TextDocumentChangeReason.Undo ? 'undo' : 'redo')).catch(() => undefined);
             const editor = vscode.window.activeTextEditor;
             if (document !== editor?.document) return;
             // Undo and Redo move the cursor after the change, and then it can go to a cell from there. The second answer comes after both.
@@ -1302,7 +1304,7 @@ export function registerTableKeys(parseDocument: (document: vscode.TextDocument)
             halves = undefined;
             copied = undefined;
             redone = undefined;
-            for (const name of contexts.keys()) void vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, false);
+            for (const name of contexts.keys()) void Promise.resolve(vscode.commands.executeCommand('setContext', `ideCustomizations.${name}`, false)).catch(() => undefined);
             contexts.clear();
         },
     };
@@ -1361,7 +1363,10 @@ function isInView(editor: vscode.TextEditor, offset: number): boolean {
 // Whether a line of the editor can start at a place in the source, in a window of 40 columns or more.
 function canBreakAt({ document, options }: vscode.TextEditor, { line, character }: vscode.Position): boolean {
     const findBreaks = createSourceBreaker(document.lineAt(line).text, Number(options.tabSize));
-    return Array.from({ length: MAX_COLUMNS - 40 }, (_value, i) => findBreaks(i + 40)).some((starts) => starts.includes(character));
+    for (let columns = 40; columns < MAX_COLUMNS; columns++) {
+        if (findBreaks(columns).includes(character)) return true;
+    }
+    return false;
 }
 
 // The one edit that turns a text into another one.

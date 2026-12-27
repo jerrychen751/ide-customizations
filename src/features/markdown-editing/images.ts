@@ -1,7 +1,12 @@
-import { open, stat } from 'node:fs/promises';
+import { lookup } from 'node:dns/promises';
+import { open, realpath, stat } from 'node:fs/promises';
+import { isIP } from 'node:net';
+import path from 'node:path';
 import * as vscode from 'vscode';
 import { setLru, touchLru } from './lru.ts';
 import { clampInt } from './styles.ts';
+
+export type RemoteImagesPolicy = 'off' | 'trustedWorkspaces' | 'always';
 
 export interface ImageSettings {
     // Maximum height in pixels; 0 means unlimited height fitted to editor width.
@@ -31,12 +36,21 @@ interface ImageLocator extends vscode.Disposable {
     locate: (document: vscode.TextDocument, address: string, allowRemoteFetch?: boolean | (() => boolean)) => LocatedImage | undefined;
 }
 
+export interface ImageLocatorOptions {
+    resolveHost?: (hostname: string) => Promise<string[]> | string[];
+}
+
 export function readImageSettings(): ImageSettings {
     const config = vscode.workspace.getConfiguration('ideCustomizations.markdownEditing');
     return {
         imageMaxHeight: clampInt(config.get<unknown>('imageMaxHeight', 600), 600, 0, 100_000),
         imageMaxWidth: clampInt(config.get<unknown>('imageMaxWidth', 0), 0, 0, 100_000),
     };
+}
+
+function readRemoteImagesPolicy(): RemoteImagesPolicy {
+    const raw = vscode.workspace.getConfiguration('ideCustomizations.markdownEditing').get<unknown>('remoteImages', 'trustedWorkspaces');
+    return raw === 'off' || raw === 'always' ? raw : 'trustedWorkspaces';
 }
 
 // Computes the target CSS max-width in pixels for a known natural size without upscaling past natural dimensions.
@@ -57,6 +71,7 @@ export function computeHoverWidth(size: ImageSize | undefined, settings: ImageSe
 
 interface CachedImage {
     size?: ImageSize;
+    finalHref?: string;
     mtime?: number;
     fileSize?: number;
     checkedAt?: number;
@@ -65,82 +80,250 @@ interface CachedImage {
 
 // Maximum bytes read from local or remote image files to parse their dimension headers.
 const MAX_HEADER_BYTES = 64 * 1024;
+const MAX_REMOTE_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_CACHED_IMAGES = 500;
+const MAX_REDIRECT_HOPS = 5;
+const MAX_IMAGE_DIMENSION = 65_536;
+
+function parseIpv6Hextets(address: string): number[] | undefined {
+    const zoneIndex = address.indexOf('%');
+    const clean = zoneIndex >= 0 ? address.slice(0, zoneIndex) : address;
+    const sides = clean.split('::');
+    if (sides.length > 2) return undefined;
+    const parsePart = (part: string): number[] | undefined => {
+        if (part === '') return [];
+        const tokens = part.split(':');
+        const out: number[] = [];
+        for (let i = 0; i < tokens.length; i++) {
+            const token = tokens[i]!;
+            if (token.includes('.')) {
+                if (i !== tokens.length - 1 || isIP(token) !== 4) return undefined;
+                const octets = token.split('.').map(Number);
+                if (octets.length !== 4) return undefined;
+                out.push(((octets[0]! << 8) | octets[1]!), ((octets[2]! << 8) | octets[3]!));
+            } else {
+                if (!/^[\da-f]{1,4}$/i.test(token)) return undefined;
+                out.push(parseInt(token, 16));
+            }
+        }
+        return out;
+    };
+    const left = parsePart(sides[0]!);
+    if (!left) return undefined;
+    if (sides.length === 1) return left.length === 8 ? left : undefined;
+    const right = parsePart(sides[1]!);
+    if (!right || left.length + right.length >= 8) return undefined;
+    return [...left, ...Array.from({ length: 8 - left.length - right.length }, () => 0), ...right];
+}
+
+function isBlockedIpv4(address: string): boolean {
+    const octets = address.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = octets as [number, number, number, number];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+}
+
+export function isBlockedIpAddress(address: string): boolean {
+    const lower = address.trim().toLowerCase().replace(/^\[|\]$/g, '');
+    const family = isIP(lower.split('%')[0] ?? lower);
+    if (family === 4) return isBlockedIpv4(lower);
+    if (family === 6) {
+        const h = parseIpv6Hextets(lower);
+        if (!h) return true;
+        const zeroPrefix = (count: number) => h.slice(0, count).every((v) => v === 0);
+        // Unspecified (::/128), loopback (::1/128), IPv4-compatible (::/96).
+        if (zeroPrefix(6)) return true;
+        // IPv4-mapped (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96).
+        if ((zeroPrefix(5) && h[5] === 0xffff) || (zeroPrefix(4) && h[4] === 0xffff && h[5] === 0)) {
+            const hi = h[6]!;
+            const lo = h[7]!;
+            return isBlockedIpv4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+        }
+        // NAT64 well-known (64:ff9b::/96) and local (64:ff9b:1::/48).
+        if (h[0] === 0x0064 && h[1] === 0xff9b && (h[2] === 0x0001 || (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0))) return true;
+        // Discard (100::/64) and 6to4 (2002::/16).
+        if ((h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) || h[0] === 0x2002) return true;
+        // ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8).
+        if ((h[0]! & 0xfe00) === 0xfc00) return true;
+        if ((h[0]! & 0xffc0) === 0xfe80) return true;
+        if ((h[0]! & 0xffc0) === 0xfec0) return true;
+        if ((h[0]! & 0xff00) === 0xff00) return true;
+        return false;
+    }
+    return true;
+}
+
+function isBlockedHostname(hostname: string): boolean {
+    const clean = hostname.trim().toLowerCase().replace(/\.$/, '');
+    if (!clean || clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local') || clean.endsWith('.internal')) return true;
+    const bare = clean.replace(/^\[|\]$/g, '');
+    if (isIP(bare) !== 0) return isBlockedIpAddress(bare);
+    return false;
+}
+
+async function resolveHostDefault(hostname: string): Promise<string[]> {
+    const records = await lookup(hostname, { all: true, verbatim: true });
+    return records.map(({ address }) => address);
+}
 
 // Gives the addresses the window can load an image from. The image is looked for first, and onFound runs when it turns out to be there or changes on disk.
-export function createImageLocator(onFound: () => void): ImageLocator {
+export function createImageLocator(onFound: () => void, options: ImageLocatorOptions = {}): ImageLocator {
     const found = new Map<string, CachedImage>();
     const asking = new Set<string>();
     const askedAt = new Map<string, number>();
+    const dnsCache = new Map<string, { safe: boolean; at: number }>();
     const controller = new AbortController();
     let isDisposed = false;
+    const resolveHost = options.resolveHost ?? resolveHostDefault;
+
+    const verifyRemoteUrl = async (rawUrl: string): Promise<URL | undefined> => {
+        if (!URL.canParse(rawUrl)) return undefined;
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'https:') return undefined;
+        const host = parsed.hostname;
+        if (isBlockedHostname(host)) return undefined;
+        const bare = host.replace(/^\[|\]$/g, '');
+        if (isIP(bare) !== 0) return parsed;
+        const cached = dnsCache.get(host);
+        if (cached && Date.now() - cached.at < 60_000) return cached.safe ? parsed : undefined;
+        try {
+            const addresses = await resolveHost(host);
+            const safe = addresses.length > 0 && addresses.every((addr) => !isBlockedIpAddress(addr));
+            setLru(dnsCache, host, { safe, at: Date.now() }, 200);
+            return safe ? parsed : undefined;
+        } catch {
+            return undefined;
+        }
+    };
+
+    const fetchSafeRemoteHeader = async (initialHref: string): Promise<{ bytes: Uint8Array; isExplicitImage: boolean; finalHref: string } | undefined> => {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+        let currentHref = initialHref;
+        for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            const safeUrl = await verifyRemoteUrl(currentHref);
+            if (!safeUrl || isDisposed) return undefined;
+            const response = await fetch(safeUrl.href, { signal, redirect: 'manual' });
+            if (isDisposed) {
+                await response.body?.cancel().catch(() => undefined);
+                return undefined;
+            }
+            if (response.status >= 300 && response.status < 400) {
+                const location = response.headers.get('location');
+                await response.body?.cancel().catch(() => undefined);
+                if (!location || hop === MAX_REDIRECT_HOPS) return undefined;
+                try {
+                    currentHref = new URL(location, safeUrl).href;
+                } catch {
+                    return undefined;
+                }
+                continue;
+            }
+            const contentType = (response.headers.get('content-type') ?? '').trim();
+            const isExplicitImage = /^image\//i.test(contentType);
+            const isOctetStream = contentType === '' || /^application\/octet-stream\b/i.test(contentType);
+            if (!response.ok || (!isExplicitImage && !isOctetStream)) {
+                await response.body?.cancel().catch(() => undefined);
+                return undefined;
+            }
+            const bytes = response.body ? await readHeaderBytes(response.body) : undefined;
+            if (isDisposed || !bytes || bytes.byteLength === 0) return undefined;
+            return { bytes, isExplicitImage, finalHref: safeUrl.href };
+        }
+        return undefined;
+    };
 
     const locate = (document: vscode.TextDocument, address: string, allowRemoteFetch: boolean | (() => boolean) = true): LocatedImage | undefined => {
         if (isDisposed) return undefined;
         if (/^https:/i.test(address)) {
             if (!URL.canParse(address)) return undefined;
-            const { href } = new URL(address);
+            const parsed = new URL(address);
+            if (isBlockedHostname(parsed.hostname)) return undefined;
+            const isUntrusted = vscode.workspace.isTrusted === false;
+            const remotePolicy = readRemoteImagesPolicy();
+            const isRemoteAllowed = remotePolicy === 'always' || (remotePolicy === 'trustedWorkspaces' && !isUntrusted);
+            if (!isRemoteAllowed) return undefined;
+            const { href } = parsed;
             const cached = touchLru(found, href);
-            if (cached) return { uri: escapeAddress(href), cssAddress: escapeAddress(href), iconUri: vscode.Uri.parse(href), size: cached.size, revision: cached.revision };
+            if (cached) {
+                const resolvedHref = cached.finalHref ?? href;
+                return { uri: escapeAddress(resolvedHref), cssAddress: escapeAddress(resolvedHref), iconUri: vscode.Uri.parse(resolvedHref), size: cached.size, revision: cached.revision };
+            }
             const allowed = typeof allowRemoteFetch === 'function' ? allowRemoteFetch() : allowRemoteFetch;
             if (!allowed) return undefined;
             // An image that did not load is left alone for a minute.
             if (Date.now() - (askedAt.get(href) ?? -Infinity) > 60_000) {
                 setLru(askedAt, href, Date.now(), MAX_CACHED_IMAGES);
-                void fetch(href, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) }).then(async (response) => {
-                    if (isDisposed) {
-                        await response.body?.cancel().catch(() => undefined);
-                        return;
-                    }
-                    // Some servers do not name the type of a file that they send.
-                    if (!response.ok || !/^(image\/|application\/octet-stream)/i.test(response.headers.get('content-type') ?? 'application/octet-stream')) {
-                        await response.body?.cancel().catch(() => undefined);
-                        return;
-                    }
-                    const header = response.body ? await readHeaderBytes(response.body) : undefined;
-                    if (isDisposed || !header || header.byteLength === 0) return;
-                    setLru(found, href, { size: readImageSize(header), revision: 0 }, MAX_CACHED_IMAGES);
+                void fetchSafeRemoteHeader(href).then((result) => {
+                    if (isDisposed || !result) return;
+                    const size = readImageSize(result.bytes);
+                    // Non-image content types (or missing headers) must prove valid image magic bytes.
+                    if (!result.isExplicitImage && !size) return;
+                    setLru(found, href, { size, finalHref: result.finalHref, revision: 0 }, MAX_CACHED_IMAGES);
                     onFound();
                 }).catch(() => undefined);
             }
             return undefined;
         }
-        if (/^[a-z][a-z\d+.-]+:/i.test(address) || document.uri.scheme !== 'file') return undefined;
+        if (/^[a-z][a-z\d+.-]*:/i.test(address)) return undefined;
         // Strip URL fragment/query (e.g. diagram.svg#dark, img.png?v=1) before decoding percent-escapes so literal %23/%3F stay intact.
         const cleanAddress = stripLocalQueryAndFragment(address);
         if (!cleanAddress) return undefined;
-        let path = cleanAddress;
+        let decodedPath = cleanAddress;
         try {
-            path = decodeURIComponent(cleanAddress);
+            decodedPath = decodeURIComponent(cleanAddress);
         } catch {
             // A bare % is allowed in a file name, so an address that cannot be decoded is taken as it is written.
         }
-        const root = path.startsWith('/') ? vscode.workspace.getWorkspaceFolder(document.uri)?.uri : vscode.Uri.joinPath(document.uri, '..');
+        // Reject Windows absolute drive paths or UNC paths in Markdown links; normalize relative backslashes to forward slashes.
+        if (/^(?:[A-Za-z]:[/\\]|\\\\)/.test(decodedPath)) return undefined;
+        const normalizedPath = decodedPath.replaceAll('\\', '/');
+        const workspaceRoot = vscode.workspace.getWorkspaceFolder(document.uri)?.uri;
+        const docDir = vscode.Uri.joinPath(document.uri, '..');
+        const root = normalizedPath.startsWith('/') ? workspaceRoot : docDir;
         if (!root) return undefined;
-        const file = vscode.Uri.joinPath(root, path);
-        if (file.scheme !== 'file') return undefined;
+        const file = vscode.Uri.joinPath(root, normalizedPath);
+        if (file.scheme !== document.uri.scheme) return undefined;
+        const isLocalFile = file.scheme === 'file';
+        const isUntrusted = vscode.workspace.isTrusted === false;
+        const boundaryRoot = workspaceRoot ?? docDir;
+        if (isUntrusted && !isUriWithinRoot(boundaryRoot, file)) return undefined;
+
         const key = file.toString();
         const cached = touchLru(found, key);
         if (cached) {
             // Periodically re-stat cached local files so disk edits, replacements, or deletions update live.
-            if (!asking.has(key) && Date.now() - (cached.checkedAt ?? 0) > 2_000) {
+            if (isLocalFile && !asking.has(key) && Date.now() - (cached.checkedAt ?? 0) > 2_000) {
                 asking.add(key);
-                void refreshLocalImage(file, key, cached, found, () => isDisposed, onFound).finally(() => asking.delete(key));
+                void refreshLocalImage(file, key, cached, found, isUntrusted ? boundaryRoot.fsPath : undefined, () => isDisposed, onFound).finally(() => asking.delete(key));
             }
             const cacheBust = cached.mtime ? `?t=${cached.mtime}` : '';
+            const authorityPrefix = file.authority ? `/${encodeURIComponent(file.authority)}` : '';
+            const cssAddress = isLocalFile
+                ? `vscode-file://vscode-app${authorityPrefix}${escapeAddress(encodeURI(file.path).replace(/[?#]/g, encodeURIComponent))}${cacheBust}`
+                : escapeAddress(key);
             return {
-                uri: key,
-                cssAddress: `vscode-file://vscode-app${escapeAddress(encodeURI(file.path).replace(/[?#]/g, encodeURIComponent))}${cacheBust}`,
+                uri: escapeAddress(key),
+                cssAddress,
                 iconUri: file,
                 size: cached.size,
                 revision: cached.revision,
             };
         }
         // A window loads only these types from a disk.
-        if (!asking.has(key) && /\.(svg|png|jpe?g|gif|bmp|webp)$/i.test(path)) {
+        if (!asking.has(key) && /\.(svg|png|jpe?g|gif|bmp|webp)$/i.test(normalizedPath)) {
             asking.add(key);
             // Nothing is remembered about a missing file, so one that is added later shows up at the next change.
-            void readLocalImageHead(file.fsPath).then((head) => {
+            const readPromise = isLocalFile
+                ? readLocalImageHead(file.fsPath, isUntrusted ? boundaryRoot.fsPath : undefined)
+                : readWorkspaceFsImageHead(file);
+            void readPromise.then((head) => {
                 if (isDisposed || !head) return;
                 setLru(found, key, { size: readImageSize(head.bytes), mtime: head.mtime, fileSize: head.fileSize, checkedAt: Date.now(), revision: 0 }, MAX_CACHED_IMAGES);
                 onFound();
@@ -155,13 +338,34 @@ export function createImageLocator(onFound: () => void): ImageLocator {
         found.clear();
         asking.clear();
         askedAt.clear();
+        dnsCache.clear();
     };
 
     return { locate, dispose };
 }
 
+function isUriWithinRoot(root: vscode.Uri, candidate: vscode.Uri): boolean {
+    if (root.scheme !== candidate.scheme || root.authority !== candidate.authority) return false;
+    const rootPath = root.path.replace(/\/+$/, '');
+    return candidate.path === rootPath || candidate.path.startsWith(`${rootPath}/`);
+}
+
+async function isRealPathWithinRoot(rootFsPath: string, candidateFsPath: string): Promise<boolean> {
+    try {
+        const [realRoot, realCandidate] = await Promise.all([realpath(rootFsPath), realpath(candidateFsPath)]);
+        const rel = path.relative(realRoot, realCandidate);
+        return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    } catch {
+        return false;
+    }
+}
+
 // Reads at most MAX_HEADER_BYTES from a regular local file without loading multi-megabyte images into extension host memory.
-async function readLocalImageHead(filePath: string): Promise<{ bytes: Buffer; mtime: number; fileSize: number } | undefined> {
+async function readLocalImageHead(filePath: string, confineRootFsPath?: string): Promise<{ bytes: Buffer; mtime: number; fileSize: number } | undefined> {
+    if (confineRootFsPath !== undefined && !(await isRealPathWithinRoot(confineRootFsPath, filePath))) return undefined;
+    // Check stat() before open() so POSIX FIFOs/named pipes cannot block a libuv thread in open().
+    const preInfo = await stat(filePath);
+    if (!preInfo.isFile() || preInfo.size === 0) return undefined;
     const handle = await open(filePath, 'r');
     try {
         const info = await handle.stat();
@@ -180,12 +384,22 @@ async function readLocalImageHead(filePath: string): Promise<{ bytes: Buffer; mt
     }
 }
 
-async function refreshLocalImage(file: vscode.Uri, key: string, cached: CachedImage, found: Map<string, CachedImage>, isDisposed: () => boolean, onFound: () => void): Promise<void> {
+async function readWorkspaceFsImageHead(file: vscode.Uri): Promise<{ bytes: Buffer; mtime: number; fileSize: number } | undefined> {
+    const info = await vscode.workspace.fs.stat(file);
+    if ((info.type & vscode.FileType.File) === 0 || info.size === 0 || info.size > MAX_REMOTE_WORKSPACE_FILE_BYTES) return undefined;
+    const data = await vscode.workspace.fs.readFile(file);
+    if (data.byteLength === 0) return undefined;
+    const slice = data.byteLength > MAX_HEADER_BYTES ? data.subarray(0, MAX_HEADER_BYTES) : data;
+    return { bytes: Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength), mtime: info.mtime, fileSize: info.size };
+}
+
+async function refreshLocalImage(file: vscode.Uri, key: string, cached: CachedImage, found: Map<string, CachedImage>, confineRootFsPath: string | undefined, isDisposed: () => boolean, onFound: () => void): Promise<void> {
     const evict = () => {
         found.delete(key);
         onFound();
     };
     try {
+        if (confineRootFsPath !== undefined && !(await isRealPathWithinRoot(confineRootFsPath, file.fsPath))) return evict();
         const info = await stat(file.fsPath);
         if (isDisposed()) return;
         if (!info.isFile() || info.size === 0) return evict();
@@ -193,7 +407,7 @@ async function refreshLocalImage(file: vscode.Uri, key: string, cached: CachedIm
             cached.checkedAt = Date.now();
             return;
         }
-        const head = await readLocalImageHead(file.fsPath);
+        const head = await readLocalImageHead(file.fsPath, confineRootFsPath);
         if (isDisposed()) return;
         if (!head) return evict();
         setLru(found, key, { size: readImageSize(head.bytes), mtime: head.mtime, fileSize: head.fileSize, checkedAt: Date.now(), revision: cached.revision + 1 }, MAX_CACHED_IMAGES);
@@ -233,7 +447,7 @@ async function readHeaderBytes(body: ReadableStream<Uint8Array>): Promise<Uint8A
 
 // The address comes from the file being edited and ends up in VS Code's own style sheet, so nothing in it may end the url() it is put in. In a hover, a parenthesis or a | would end it too.
 function escapeAddress(address: string): string {
-    return address.replace(/["'()\\<>{};|\s]/g, (char) => `%${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
+    return address.replace(/["'()\\<>{};| \t\r\n\f\v]/g, (char) => `%${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
 
 // The size that a picture has of its own, as the start of its file gives it. Undefined where the size is not there.
@@ -301,5 +515,5 @@ function readSvgSize(buffer: Buffer): ImageSize | undefined {
 }
 
 function validateImageSize(width: number, height: number): ImageSize | undefined {
-    return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 ? { width, height } : undefined;
+    return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0 && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION ? { width, height } : undefined;
 }

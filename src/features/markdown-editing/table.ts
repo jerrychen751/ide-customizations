@@ -408,7 +408,8 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                 let [from, to] = [first, last];
                 for (const [i, { layout }] of buckets.entries()) {
                     if (!layout) continue;
-                    from = Math.min(from, layout.tops.findIndex((top, row) => top + layout.heights[row] > spans[i]!.top));
+                    const firstVisible = layout.tops.findIndex((top, row) => top + layout.heights[row] > spans[i]!.top);
+                    if (firstVisible >= 0) from = Math.min(from, firstVisible);
                     while (layout.tops[to + 1] < spans[i]!.bottom) to++;
                 }
                 const shown = contents.slice(from, to + 1).map((_cells, i) => readRow(from + i));
@@ -725,8 +726,11 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     // The last character that is drawn in front of this one, and the next one of the source.
                     const [before, after] = [text[(units.at(-1)?.end ?? cell.from) - 1], text[at + 1]];
                     // A long word can go on in the next line behind a dash or a slash, but not a short one with a slash such as TCP/IP or $20/h, not in the middle of a date, a number such as 3/4, an arrow or an option such as --dry-run, and not right behind the ~ or the dots that a path starts with.
-                    const isShort = () => /[^\s|]*$/.exec(text.slice(cell.from, at))![0].length + /^[^\s|]*/.exec(text.slice(at, cell.to))![0].length <= 12;
-                    const isBreak = /[/-]/.test(segment) && !(segment === '/' && isShort()) && !/[\s|([{"'<-]/.test(before) && !/[/>-]/.test(after) && !(/\d/.test(after) && (segment === '-' || /\d/.test(before))) && !/(^|[\s|([{"'`])(-[^\s|`]*|[.~]+)$/.test(text.slice(cell.from, at));
+                    const beforeStart = Math.max(cell.from, at - 32);
+                    const beforeWindow = (beforeStart > cell.from ? 'a' : '') + text.slice(beforeStart, at);
+                    const afterWindow = text.slice(at, Math.min(cell.to, at + 16));
+                    const isShort = () => /[^\s|]*$/.exec(beforeWindow)![0].length + /^[^\s|]*/.exec(afterWindow)![0].length <= 12;
+                    const isBreak = /[/-]/.test(segment) && !(segment === '/' && isShort()) && !/[\s|([{"'<-]/.test(before) && !/[/>-]/.test(after) && !(/\d/.test(after) && (segment === '-' || /\d/.test(before))) && !/(^|[\s|([{"'`])(-[^\s|`]*|[.~]+)$/.test(beforeWindow);
                     units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: isBreak || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
                 }
             }

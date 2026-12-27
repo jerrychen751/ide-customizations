@@ -54,7 +54,7 @@ function parseBlockMath(cx: BlockContext, line: Line & { depth?: number }): bool
         parts.push(...line.markers);
         start = line.pos;
         // TeX allows no blank line inside a formula, so stopping at one keeps a formula that is still being typed from taking in the rest of the file.
-    } while (line.depth! >= cx.depth && line.text.slice(line.pos).trim() !== '');
+    } while ((line.depth ?? cx.depth) >= cx.depth && line.text.slice(line.pos).trim() !== '');
     cx.addElement(cx.elt('OpenMath', from, cx.prevLineEnd()));
     return true;
 }

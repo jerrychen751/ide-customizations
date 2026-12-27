@@ -79,9 +79,10 @@ class MockUri {
         return new MockUri(value, scheme, value);
     }
     static joinPath(base: MockUri, ...parts: string[]): MockUri {
-        const segments = base.path.split('/').filter(Boolean);
+        const normalizedBase = base.path.replaceAll('\\', '/');
+        const segments = normalizedBase.split('/').filter(Boolean);
         for (const part of parts) {
-            for (const segment of part.split('/')) {
+            for (const segment of part.replaceAll('\\', '/').split('/')) {
                 if (!segment || segment === '.') continue;
                 if (segment === '..') segments.pop();
                 else segments.push(segment);
@@ -858,4 +859,45 @@ test('the bullet Tab shortcut follows the cursor, and an edit alone never turns 
     assert.equal(onDidOpenTextDocument.count(), 0);
     assert.equal(onDidChangeTextDocument.count(), 0);
     assert.equal(onDidChangeActiveTextEditor.count(), 0);
+});
+
+test('handles adversarial Markdown, malformed theme colors, and non-numeric indentSize safely', async () => {
+    const { collectMarkup, growToSymbols } = await import('../src/features/markdown-editing/markup.ts');
+    const { sanitizeThemeColors } = await import('../src/features/markdown-editing/theme.ts');
+    const { normalizeIndentOptions } = await import('../src/features/markdown-editing/bullet-keys.ts');
+
+    // 15,000 adjacent hidden spans must not overflow the call stack in growToSymbols.
+    const manyHidden = collectMarkup('![](a)'.repeat(15_000));
+    const grown = growToSymbols({ from: 0, to: 0 }, manyHidden);
+    assert.equal(grown.from, 0);
+    assert.ok(grown.to > 0);
+
+    // Many spaces/quotes across lines in a completed task item must stay linear (no quadratic ReDoS in doneTaskText).
+    const started = performance.now();
+    const taskMarkups = collectMarkup(`- [x] start\n${'>   item\n'.repeat(2_000)}  ${' '.repeat(5_000)}end`);
+    assert.ok(performance.now() - started < 200, 'doneTaskText scan stayed linear');
+    assert.ok(taskMarkups.some((m) => m.kind === 'doneTaskText'));
+
+    // Non-string and CSS-injection theme colors are stripped.
+    assert.deepEqual(sanitizeThemeColors({
+        'editor.foreground': '#ffffff',
+        'editor.background': '#1e1e1eff',
+        badNum: 123,
+        cssInject: '#fff; } * { display: none',
+    }), {
+        'editor.foreground': '#ffffff',
+        'editor.background': '#1e1e1eff',
+    });
+
+    // Non-numeric editor.options.indentSize / tabSize never produce NaN.
+    assert.deepEqual(normalizeIndentOptions({ tabSize: 'auto', indentSize: 'tabSize', insertSpaces: true }), { tabSize: 4, indentSize: 4, insertSpaces: true });
+    assert.deepEqual(normalizeIndentOptions({ tabSize: 2, indentSize: 'tabSize', insertSpaces: false }), { tabSize: 2, indentSize: 2, insertSpaces: false });
+
+    // Expanded, NAT64, IPv4-compatible, 6to4, and site-local IPv6 addresses are all blocked.
+    const { isBlockedIpAddress } = await import('../src/features/markdown-editing/images.ts');
+    for (const ip of ['0:0:0:0:0:0:0:1', '0:0:0:0:0:0:0:0', '::127.0.0.1', '0:0:0:0:0:ffff:127.0.0.1', '64:ff9b::127.0.0.1', '2002:7f00:1::1', 'fec0::1', '198.18.0.1']) {
+        assert.equal(isBlockedIpAddress(ip), true, `expected ${ip} to be blocked`);
+    }
+    assert.equal(isBlockedIpAddress('2606:2800:220:1:248:1893:25c8:1946'), false);
+    assert.equal(isBlockedIpAddress('93.184.216.34'), false);
 });

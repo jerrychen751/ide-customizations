@@ -25,6 +25,11 @@ const adaptor = liteAdaptor();
 RegisterHTMLHandler(adaptor);
 // The renderers of the last few files, by their definitions.
 const renderers = new Map<string, FormulaRenderer>();
+const MAX_FORMULA_CHARS = 4_000;
+
+export function clearFormulaCache(): void {
+    renderers.clear();
+}
 
 // A command that one formula defines is there for all formulas of its file, and for no other file. MathJax keeps what it has once read, so every set of definitions has a MathJax of its own.
 export function findFormulaRenderer(formulas: string[]): FormulaRenderer {
@@ -96,20 +101,24 @@ export function createFormulaCache(maxCount: number, maxChars: number): {
 }
 
 function renderFormula(page: ReturnType<typeof mathjax.document>, tex: string, isDisplayMath: boolean): Formula | undefined {
+    if (tex.length > MAX_FORMULA_CHARS) return undefined;
     // An equation number would stretch the image to the width of a page that does not exist here, and a label may be used only once, which editing the formula breaks.
     const source = tex.replace(/\\label\{[^}]*\}/g, '').replace(/\\tag\*?\{([^}]*)\}/g, '\\qquad(\\text{$1})');
-    let svg: Parameters<typeof adaptor.outerHTML>[0];
+    let markup: string;
+    let viewBox: string | undefined;
     try {
-        svg = adaptor.firstChild(page.convert(source, { display: isDisplayMath })) as typeof svg;
+        const svg = adaptor.firstChild(page.convert(source, { display: isDisplayMath })) as Parameters<typeof adaptor.outerHTML>[0] | null;
+        if (!svg || adaptor.kind(svg) !== 'svg') return undefined;
+        // A formula is drawn in one color, so a box filled with another color would cover what is in it.
+        markup = adaptor.outerHTML(svg).replace(/<rect[^>]* data-bgcolor="true"[^>]*><\/rect>/g, '');
+        viewBox = adaptor.getAttribute(svg, 'viewBox');
     } catch {
         // MathJax reports bad TeX in its output, but a very deeply nested formula can still overflow the stack, which would stop everything else from being drawn.
         return undefined;
     }
-    // A formula is drawn in one color, so a box filled with another color would cover what is in it.
-    const markup = adaptor.outerHTML(svg).replace(/<rect[^>]* data-bgcolor="true"[^>]*><\/rect>/g, '');
-    if (markup.includes('data-mjx-error')) return undefined;
+    if (markup.includes('data-mjx-error') || !viewBox) return undefined;
     // MathJax draws 1000 units to the em and puts the baseline at 0.
-    const [, top, width, height] = adaptor.getAttribute(svg, 'viewBox').split(' ').map((value: string) => Number(value) / 1000);
+    const [, top, width, height] = viewBox.split(' ').map((value: string) => Number(value) / 1000);
     if (!(width > 0 && height > 0)) return undefined;
     return {
         image: `data:image/svg+xml;base64,${Buffer.from(markup).toString('base64')}`,

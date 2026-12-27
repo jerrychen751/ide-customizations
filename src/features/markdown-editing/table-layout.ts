@@ -47,6 +47,10 @@ export function countColumns(text: string, tabSize: number): number {
 // What was counted for the last lines of source. Most of them are the same in the next drawing.
 const sourceCounts = new Map<string, number[]>();
 
+export function clearSourceCountsCache(): void {
+    sourceCounts.clear();
+}
+
 // How many lines VS Code breaks a line of source into, for each wrap column from 1 up. An extension cannot ask, so this follows createLineBreaks in VS Code's monospaceLineBreaksComputer.ts.
 export function countSourceLines(line: string, maxColumn: number, tabSize: number): number[] {
     const step = normalizeTabSize(tabSize);

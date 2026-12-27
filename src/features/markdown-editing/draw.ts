@@ -65,6 +65,16 @@ interface DrawMarkupOptions {
 // The CSS that was written for text in some lines, by those lines, what is drawn in them, and where the text is. Most lines are the same in the next drawing.
 const writtenCss = new Map<string, string[]>();
 
+export function clearDrawCaches(): void {
+    writtenCss.clear();
+}
+
+function sanitizeFontFamily(raw: unknown): string {
+    if (typeof raw !== 'string') return 'monospace';
+    const clean = raw.replace(/[;{}\r\n]|\/\*|\*\//g, '').trim();
+    return clean.length > 0 ? clean : 'monospace';
+}
+
 // The lines are the ones to draw. Click targets are many, so only the tables on the lines near the ones in view get them. The symbols show around the settled selections, which lag behind the selections while the mouse moves the cursor. The tables to show as source are the ones that the user asked to see as they are written. While the user types, some of the last drawing stays, and the lines in view are drawn anew.
 export function drawMarkup({ document, markups, selections, settled, lines, targetLines, renderers: { findFormulaRenderer, highlight, renderTable, locateImage, hasImageZones: checkImageZones }, sourceTables = [], folds = [], columnsBefore, typing }: DrawMarkupOptions): Drawing {
     const hasFormulas = Boolean(findFormulaRenderer);
@@ -215,7 +225,7 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
             drawOverLines(range, left, background, true, (middle, room) => `top: ${middle + ((below - above) / 2) * lineHeight - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;${maxOverlayWidth}`, { above, below });
         } else if (kind === 'tableRow') {
             const table = markup.table!;
-            if (sourceTables.includes(table)) continue;
+            if (sourceTables.includes(table) || table.rows.length > 200 || table.alignments.length > 30 || table.to - table.from > 50_000) continue;
             // Two tables with the same text are drawn the same way, and the number keeps their click targets apart.
             const number = tableIndex.get(table)!;
             let drawnTable = drawnTables.get(table);
@@ -430,7 +440,7 @@ function readMetrics(document: vscode.TextDocument): EditorMetrics {
             .editor-scrollable:has(${name}) > .lines-content:not(&) { container-type: inline-size; box-sizing: content-box; width: calc(anchor-size(--text width) + ${scrollbarWidth}px) !important; padding-right: 100000px; }`
         : `.editor-scrollable:has(${name}):not(&) { container-type: inline-size; }`);
     return {
-        fontFamily: settings.get<string>('fontFamily', 'monospace'),
+        fontFamily: sanitizeFontFamily(settings.get<unknown>('fontFamily', 'monospace')),
         fontSize,
         lineHeight,
         tabSize,

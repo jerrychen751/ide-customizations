@@ -295,7 +295,7 @@ export function createImageZones({ parseDocument, locateImage, onError }: {
         // Empty body is required so both VS Code and Antigravity exclude the thread from the Comments Panel and skip openCommentsView.
         body: '',
         mode: vscode.CommentMode.Preview,
-        author: { name: `${IMAGE_AUTHOR_PREFIX}${target.imageKey}`, iconPath: target.iconUri },
+        author: { name: `${IMAGE_AUTHOR_PREFIX}${target.imageKey};`, iconPath: target.iconUri },
     });
 
     const nudgeEntry = (entry: TrackedThread) => {
@@ -512,7 +512,12 @@ export function createImageZones({ parseDocument, locateImage, onError }: {
         for (const timer of pendingUnknownTimers) clearTimeout(timer);
         pendingUnknownTimers.clear();
         for (const uriKey of [...threadsByUri.keys()]) disposeUriThreads(uriKey);
-        // Do not call controller.dispose(): reusing sharedController avoids Antigravity 1.107 re-disposing already-disposed threads.
+        // Only keep sharedController on Antigravity (1.107 re-disposes already-disposed threads). On VS Code/Cursor, dispose normally.
+        const appName = vscode.env?.appName;
+        if (appName !== undefined && !/antigravity/i.test(appName) && sharedController === controller) {
+            sharedController = undefined;
+            controller.dispose();
+        }
         vscode.Disposable.from(focusCommand, imageLineType, baseRuleType, ...imageCssTypes.values(), ...uriGutterTypes.values()).dispose();
         imageCssTypes.clear();
         uriGutterTypes.clear();
@@ -559,7 +564,7 @@ function collectImageTargets(document: vscode.TextDocument, editors: readonly vs
 }
 
 function writeBaseChromeCss(): string {
-    const focusAction = '.action-label[aria-label="Edit Markdown Image"]';
+    const focusAction = '.action-label[aria-label^="Edit Markdown Image"]';
     return `
         ${IMAGE_ZONE}:not(&) { anchor-name: --ide-img-zone; anchor-scope: --ide-img-zone; pointer-events: none !important; background: transparent !important; box-shadow: none !important; overflow: visible !important; }
         ${IMAGE_ZONE} .zone-widget-container:not(&),
@@ -586,7 +591,7 @@ function writeBaseChromeCss(): string {
 }
 
 function writePerImageCss({ imageKey, indent, fontSize, compensation, size, settings }: ImageZoneTarget): string {
-    const comment = `${IMAGE_ZONE} .review-comment[aria-label="${IMAGE_AUTHOR_PREFIX}${imageKey}, "]`;
+    const comment = `${IMAGE_ZONE} .review-comment[aria-label^="${IMAGE_AUTHOR_PREFIX}${imageKey};"]`;
     const maxWidth = computeImageMaxWidth(size, settings);
     const maxHeightRule = settings.imageMaxHeight > 0 ? `max-height: ${settings.imageMaxHeight}px !important;` : 'max-height: none !important;';
     const imageRules = size && maxWidth !== undefined

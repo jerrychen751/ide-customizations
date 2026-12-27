@@ -340,7 +340,24 @@ export function collectMarkup(source: string): Markup[] {
             add(isDone ? 'doneTask' : 'openTask', box, { source: box });
             hide(box, box);
             // Neither the spaces around a line nor the > of a quote in front of a further one are done.
-            for (const { index, 0: { length } } of isDone ? text.slice(marker.to, marker.parent!.to).matchAll(/(?<=^\s*)\S(.*\S)?|[^\s>](.*\S)?/g) : []) add('doneTaskText', { from: marker.to + index, to: marker.to + index + length });
+            if (isDone) {
+                let offset = marker.to;
+                const taskEnd = marker.parent!.to;
+                while (offset < taskEnd) {
+                    const nl = text.indexOf('\n', offset);
+                    const lineEnd = nl === -1 || nl > taskEnd ? taskEnd : nl;
+                    let start = offset;
+                    if (offset > marker.to) {
+                        while (start < lineEnd && (text[start] === ' ' || text[start] === '\t' || text[start] === '>')) start++;
+                    } else {
+                        while (start < lineEnd && (text[start] === ' ' || text[start] === '\t')) start++;
+                    }
+                    let end = lineEnd;
+                    while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t' || text[end - 1] === '\r')) end--;
+                    if (end > start) add('doneTaskText', { from: start, to: end });
+                    offset = lineEnd + 1;
+                }
+            }
         } else if (!isOrdered) {
             add('bullet', mark, { source: mark });
             hide(mark, mark);
@@ -359,8 +376,24 @@ export function isTouching(a: Span, b: Span): boolean {
 
 // A cursor next to one of several symbols that touch, such as the stars of ***both***, is next to all of them.
 export function growToSymbols({ from, to }: Span, markups: Markup[]): Span {
-    const symbol = markups.find((markup) => markup.kind === 'hidden' && isTouching(markup, { from, to }) && (markup.from < from || markup.to > to));
-    return symbol ? growToSymbols({ from: Math.min(from, symbol.from), to: Math.max(to, symbol.to) }, markups) : { from, to };
+    let start = from;
+    let end = to;
+    let grew = true;
+    while (grew) {
+        grew = false;
+        for (const markup of markups) {
+            if (markup.kind !== 'hidden' || !isTouching(markup, { from: start, to: end })) continue;
+            if (markup.from < start) {
+                start = markup.from;
+                grew = true;
+            }
+            if (markup.to > end) {
+                end = markup.to;
+                grew = true;
+            }
+        }
+    }
+    return { from: start, to: end };
 }
 
 export function findLineStart(text: string, offset: number): number {

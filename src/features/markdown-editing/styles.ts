@@ -114,7 +114,8 @@ export function clampInt(value: unknown, fallback: number, min: number, max: num
 }
 
 export function readEditorTypography(document: vscode.TextDocument, settings = vscode.workspace.getConfiguration('editor', document)): { fontSize: number; lineHeight: number; tabSize: number } {
-    const fontSize = clampFloat(settings.get<unknown>('fontSize', 12), 12, 6, 128);
+    const defaultFontSize = process.platform === 'darwin' ? 12 : 14;
+    const fontSize = clampFloat(settings.get<unknown>('fontSize', defaultFontSize), defaultFontSize, 6, 128);
     const lineSetting = clampFloat(settings.get<unknown>('lineHeight', 0), 0, 0, 256);
     // VS Code's own rules for the height of a line: 0 means automatic, a small number is a multiple of the font size instead of pixels, and the height is in whole pixels.
     const automatic = process.platform === 'darwin' ? 1.5 : 1.35;

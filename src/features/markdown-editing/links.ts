@@ -14,7 +14,7 @@ export function registerLinkText(parseDocument: (document: vscode.TextDocument) 
             try {
                 const labels = parseDocument(document).filter((markup): markup is Markup & { wholeLink: NonNullable<Markup['wholeLink']> } => markup.kind === 'link' && markup.wholeLink !== undefined);
                 // VS Code works out where a link to a file leads only for as many links as it is told to, and it counts every address in the text.
-                const rawLinks = (await vscode.commands.executeCommand<vscode.DocumentLink[] | undefined>('vscode.executeLinkProvider', document.uri, Number.MAX_SAFE_INTEGER)) ?? [];
+                const rawLinks = (await vscode.commands.executeCommand<vscode.DocumentLink[] | undefined>('vscode.executeLinkProvider', document.uri, 1_000)) ?? [];
                 if (token.isCancellationRequested) return [];
                 const links = rawLinks
                     .map(({ range: { start, end }, target }) => ({ from: document.offsetAt(start), to: document.offsetAt(end), target }))

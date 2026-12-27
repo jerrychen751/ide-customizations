@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { registerBulletKeys } from './bullet-keys.ts';
 import { type DecorationPart, learnClassNames, selectPart } from './class-names.ts';
-import { drawMarkup, type Drawing, type Renderers } from './draw.ts';
+import { clearDrawCaches, drawMarkup, type Drawing, type Renderers } from './draw.ts';
 import type { CodeHighlighter } from './highlighter.ts';
 import { createImageZones } from './image-zones.ts';
 import { createImageLocator } from './images.ts';
@@ -9,6 +9,7 @@ import { registerLinkText } from './links.ts';
 import { collectMarkup, type Markup, type Selection, type Span } from './markup.ts';
 import { createCssRule, createMarkupTypes, injectCss, injectOverlayCss, LINE_COLOR, styleFont, VIEWPORT_MARGIN } from './styles.ts';
 import { findFolds, registerTableKeys } from './table-keys.ts';
+import { clearSourceCountsCache } from './table-layout.ts';
 import { createTableRenderer, PART_SIZE, styleButtons, styleColumnButton, styleLines, styleRowButton, styleRowTarget, styleTarget } from './table.ts';
 
 interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 'hidden'> {
@@ -30,6 +31,8 @@ interface DrawnState extends Pick<Drawing, 'parts' | 'columns' | 'rowsAtRest' | 
 
 // Click targets of tables are many, so they reach less far above and below the viewport than VIEWPORT_MARGIN.
 const TARGET_MARGIN = 40;
+const MAX_DOCUMENT_CHARS = 500_000;
+const MAX_DOCUMENT_LINES = 10_000;
 
 // The rules for tables name the classes of decorations, so the names come first.
 export const prepare = learnClassNames;
@@ -80,7 +83,9 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     const parseDocument = (document: vscode.TextDocument): Markup[] => {
         let entry = parsed.get(document);
         if (entry?.version !== document.version) {
-            entry = { version: document.version, markups: collectMarkup(document.getText()) };
+            const text = document.lineCount > MAX_DOCUMENT_LINES ? '' : document.getText();
+            const markups = text.length === 0 || text.length > MAX_DOCUMENT_CHARS ? [] : collectMarkup(text);
+            entry = { version: document.version, markups };
             parsed.set(document, entry);
         }
         return entry.markups;
@@ -359,9 +364,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         if (isNearEdge(state.lines, VIEWPORT_MARGIN) || isNearEdge(state.targetLines, TARGET_MARGIN) || JSON.stringify(findFolds(textEditor)) !== state.folds) scheduleDraw();
     };
 
+    let clearFormulaCacheFn: (() => void) | undefined;
     const loadFormulas = async () => {
-        const { findFormulaRenderer } = await import('./formula.ts');
+        const { clearFormulaCache, findFormulaRenderer } = await import('./formula.ts');
         if (isDisposed) return;
+        clearFormulaCacheFn = clearFormulaCache;
         renderers.findFormulaRenderer = findFormulaRenderer;
         scheduleDraw();
     };
@@ -413,15 +420,25 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
     };
     start();
 
+    let angleBracketConfig: vscode.Disposable | undefined;
+    const syncAngleBracketConfig = () => {
+        angleBracketConfig?.dispose();
+        angleBracketConfig = undefined;
+        const autoClose = vscode.workspace.getConfiguration('ideCustomizations.markdownEditing').get<boolean>('autoCloseAngleBrackets', true);
+        if (!autoClose) {
+            // Built-in markdown-basics auto-closes < with >, which gets in the way of inequalities, arrows, and CUDA <<< launches.
+            angleBracketConfig = vscode.languages.setLanguageConfiguration('markdown', {
+                autoClosingPairs: [
+                    { open: '{', close: '}' },
+                    { open: '[', close: ']' },
+                    { open: '(', close: ')' },
+                ],
+            });
+        }
+    };
+    syncAngleBracketConfig();
+
     const listeners = [
-        // Built-in markdown-basics auto-closes < with >, which gets in the way of inequalities, arrows, and CUDA <<< launches.
-        vscode.languages.setLanguageConfiguration('markdown', {
-            autoClosingPairs: [
-                { open: '{', close: '}' },
-                { open: '[', close: ']' },
-                { open: '(', close: ')' },
-            ],
-        }),
         registerLinkText(parseDocument),
         registerBulletKeys(),
         tableKeys,
@@ -448,6 +465,10 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             refreshZones();
         }),
         vscode.window.onDidChangeTextEditorSelection(({ textEditor, kind }) => {
+            if (textEditor.document.languageId !== 'markdown') {
+                isMouseSelection = false;
+                return;
+            }
             scheduleDraw();
             // This extension can move what the mouse selects a little, which is still part of the click.
             if (mouseTimer && kind === vscode.TextEditorSelectionChangeKind.Command) return;
@@ -481,6 +502,8 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             scheduleDraw();
         }),
         vscode.workspace.onDidChangeConfiguration((event) => {
+            if (event.affectsConfiguration('workbench.colorCustomizations') && isLoaded) loadTheme().catch(reportError);
+            if (event.affectsConfiguration('ideCustomizations.markdownEditing.autoCloseAngleBrackets')) syncAngleBracketConfig();
             const isEditor = event.affectsConfiguration('editor');
             const isMarkdown = event.affectsConfiguration('ideCustomizations.markdownEditing');
             const isComments = event.affectsConfiguration('comments');
@@ -498,6 +521,11 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
         mouseTimer = undefined;
         clearTimeout(typingTimer);
         typingTimer = undefined;
+        angleBracketConfig?.dispose();
+        angleBracketConfig = undefined;
+        clearDrawCaches();
+        clearSourceCountsCache();
+        clearFormulaCacheFn?.();
         const allTypeMaps = [markupTypes, sizedTypes, tokenTypes, backgroundTypes, rowTypes, targetRuleTypes, changingRuleTypes];
         vscode.Disposable.from(
             imageLocator,

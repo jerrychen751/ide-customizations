@@ -113,6 +113,10 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
     const loading = new Map<SupportedLanguage, Promise<void>>();
     const requested = new Set<SupportedLanguage>();
     const cache = new Map<string, CodeToken[]>();
+    let cacheChars = 0;
+    const maxBlockChars = 50_000;
+    const maxBlockLines = 1_000;
+    const maxCacheChars = 2_000_000;
     let isDisposed = false;
 
     const loadLanguage = (language: SupportedLanguage): Promise<void> => {
@@ -133,7 +137,9 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
     };
 
     const highlight = (code: string, name: string): CodeToken[] => {
-        if (isDisposed) return [];
+        if (isDisposed || code.length > maxBlockChars) return [];
+        let lineBreaks = 0;
+        for (let i = 0; i < code.length; i++) if (code.charCodeAt(i) === 10 && ++lineBreaks > maxBlockLines) return [];
         const normalized = name.trim().toLowerCase();
         const language: SupportedLanguage | undefined = normalized === 'cuda'
             ? 'cuda'
@@ -182,7 +188,15 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
             }
             codeTokens.sort((a, b) => a.from - b.from);
         }
-        setLru(cache, key, codeTokens, 200);
+        while (cache.size > 0 && (cache.size >= 200 || cacheChars + key.length > maxCacheChars)) {
+            const oldestKey = cache.keys().next().value!;
+            cache.delete(oldestKey);
+            cacheChars -= oldestKey.length;
+        }
+        if (key.length <= maxCacheChars) {
+            setLru(cache, key, codeTokens, 200);
+            cacheChars += key.length;
+        }
         return codeTokens;
     };
 
@@ -194,6 +208,7 @@ export async function loadHighlighter(theme: ColorTheme, onLanguageLoaded: () =>
             if (isDisposed) return;
             isDisposed = true;
             cache.clear();
+            cacheChars = 0;
             loaded.clear();
             loading.clear();
             requested.clear();
