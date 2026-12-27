@@ -72,6 +72,7 @@ async function runChecks(folder, results) {
     });
 
     // With the editor's own lenses off, every query the provider sees comes from the extension under test.
+    await setSetting('ideCustomizations.diffSafeAutoSave.enabled', true);
     await setSetting('editor.codeLens', false);
     await setSetting('editor.formatOnSave', true);
     await setSetting('files.autoSave', 'off');

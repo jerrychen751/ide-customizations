@@ -1,9 +1,29 @@
 {
   "name": "ide-customizations",
   "displayName": "IDE Customizations",
-  "description": "My own editor features for VS Code, Antigravity IDE and Cursor, in one extension.",
+  "description": "Live Markdown editing, Markdown code block diagnostics/hover/definitions, and diff-safe auto-save for VS Code, Antigravity IDE, and Cursor.",
   "version": "0.1.0",
   "publisher": "local",
+  "author": {
+    "name": "Jerry Chen",
+    "url": "https://github.com/jerrychen751"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jerrychen751/ide-customizations.git"
+  },
+  "homepage": "https://github.com/jerrychen751/ide-customizations#readme",
+  "bugs": {
+    "url": "https://github.com/jerrychen751/ide-customizations/issues"
+  },
+  "keywords": [
+    "markdown",
+    "live-preview",
+    "tables",
+    "mathjax",
+    "lsp",
+    "autosave"
+  ],
   "license": "MIT",
   "private": true,
   "engines": {
@@ -127,7 +147,7 @@
         "args": {
           "to": "up"
         },
-        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible && !parameterHintsVisible"
       },
       {
         "key": "shift+up",
@@ -136,7 +156,7 @@
           "to": "up",
           "select": true
         },
-        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable)"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible && !parameterHintsVisible"
       },
       {
         "key": "down",
@@ -144,7 +164,7 @@
         "args": {
           "to": "down"
         },
-        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible && !parameterHintsVisible"
       },
       {
         "key": "shift+down",
@@ -153,7 +173,7 @@
           "to": "down",
           "select": true
         },
-        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable)"
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !suggestWidgetVisible && !parameterHintsVisible"
       },
       {
         "key": "home",
@@ -440,6 +460,22 @@
         "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && isMac"
       },
       {
+        "key": "ctrl+shift+backspace",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "start"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && !isMac"
+      },
+      {
+        "key": "ctrl+shift+delete",
+        "command": "ideCustomizations.markdownTable.delete",
+        "args": {
+          "to": "end"
+        },
+        "when": "editorTextFocus && (ideCustomizations.inMarkdownTable || ideCustomizations.nextToMarkdownTable) && !editorReadonly && !isMac"
+      },
+      {
         "key": "cmd+backspace",
         "command": "ideCustomizations.markdownTable.delete",
         "args": {
@@ -517,7 +553,7 @@
         "args": {
           "to": "below"
         },
-        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && (!suggestWidgetVisible || !suggestWidgetHasFocusedSuggestion || !acceptSuggestionOnEnter)"
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && (!suggestWidgetVisible || !suggestWidgetHasFocusedSuggestion || !acceptSuggestionOnEnter) && !inSnippetMode && !inlineEditIsVisible"
       },
       {
         "key": "shift+enter",
@@ -587,6 +623,12 @@
         "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
       },
       {
+        "key": "ctrl+[",
+        "mac": "cmd+[",
+        "command": "noop",
+        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
+      },
+      {
         "key": "ctrl+]",
         "mac": "cmd+]",
         "command": "noop",
@@ -606,15 +648,6 @@
         "key": "ctrl+t",
         "command": "noop",
         "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly && isMac"
-      },
-      {
-        "key": "shift+\\",
-        "command": "ideCustomizations.markdownTable.insert",
-        "args": {
-          "text": "|",
-          "otherwise": "|"
-        },
-        "when": "editorTextFocus && ideCustomizations.inMarkdownTable && !editorReadonly"
       },
       {
         "key": "ctrl+c",
@@ -651,8 +684,8 @@
       "properties": {
         "ideCustomizations.diffSafeAutoSave.enabled": {
           "type": "boolean",
-          "default": true,
-          "markdownDescription": "Save the file or notebook in front after `#files.autoSaveDelay#`, except while an Antigravity inline diff is under review in it. Does nothing unless `#files.autoSave#` is `off`."
+          "default": false,
+          "markdownDescription": "Opt-in: save the file or notebook in front after `#files.autoSaveDelay#` without running format-on-save, skipping files while an Antigravity inline diff is under review. Does nothing unless `#files.autoSave#` is `off`."
         },
         "ideCustomizations.markdownCodeIntel.enabled": {
           "type": "boolean",
@@ -675,13 +708,13 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "Path of `clangd`, for CUDA, C++ and C. When empty, the one from Homebrew's LLVM comes first, then `PATH`."
+          "markdownDescription": "Path or command name of `clangd`, for CUDA, C++ and C. When empty, standard platform install locations and `PATH` are searched."
         },
         "ideCustomizations.markdownCodeIntel.basedpyrightPath": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "Path of `basedpyright-langserver`, for Python. When empty, it is searched for in `PATH` and `~/.local/bin`."
+          "markdownDescription": "Path or command name of `basedpyright-langserver`, for Python. When empty, `PATH` and standard user tool directories are searched."
         },
         "ideCustomizations.markdownCodeIntel.tsserverPath": {
           "type": "string",
@@ -693,6 +726,21 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Show Markdown as it reads while you edit it. The symbols behind the formatting appear only in the part the cursor is in."
+        },
+        "ideCustomizations.markdownEditing.remoteImages": {
+          "type": "string",
+          "enum": [
+            "off",
+            "trustedWorkspaces",
+            "always"
+          ],
+          "default": "trustedWorkspaces",
+          "markdownDescription": "Control fetching remote `https://` Markdown images for inline rendering. Remote fetches are always disabled in Restricted Mode (untrusted workspaces) and private/loopback network targets are always blocked."
+        },
+        "ideCustomizations.markdownEditing.autoCloseAngleBrackets": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Keep VS Code's default `< >` auto-closing in Markdown. Set to `false` if `<` auto-closing interferes with inequalities, arrows, or CUDA `<<<` syntax."
         },
         "ideCustomizations.markdownEditing.imageMaxHeight": {
           "type": "number",
@@ -714,7 +762,7 @@
     "test": "node --test test/*.test.ts",
     "test:lsp": "node --test test/lsp/*.test.ts",
     "build": "npm run check && npm test && node esbuild.mjs",
-    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --out ide-customizations.vsix",
+    "package": "npm run build && vsce package --no-dependencies --out ide-customizations.vsix",
     "install:ides": "npm run package && node install.mjs"
   },
   "devDependencies": {

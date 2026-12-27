@@ -29,7 +29,7 @@ await build({
             // Each import() target is its own entry point above, so a feature's code is read from disk only when that feature needs it.
             name: 'keep-dynamic-imports-separate',
             setup({ onResolve }) {
-                onResolve({ filter: /^\./ }, ({ kind, path }) => (kind === 'dynamic-import' ? { path: path.replace('.ts', '.js'), external: true } : undefined));
+                onResolve({ filter: /^\./ }, ({ kind, path }) => (kind === 'dynamic-import' ? { path: path.replace(/\.ts$/, '.js'), external: true } : undefined));
             },
         },
     ],

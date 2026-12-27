@@ -1,8 +1,13 @@
 import * as vscode from 'vscode';
 
+type FeatureDisposable = vscode.Disposable & { stop?: () => Promise<void> };
+
 interface Feature {
     setting: string;
-    load: () => Promise<{ prepare?: (logFolder: vscode.Uri, signal?: AbortSignal) => Promise<void>; activate: (log: vscode.LogOutputChannel) => vscode.Disposable }>;
+    load: () => Promise<{
+        prepare?: (logFolder: vscode.Uri, signal?: AbortSignal) => Promise<void>;
+        activate: (log: vscode.LogOutputChannel) => FeatureDisposable;
+    }>;
 }
 
 const FEATURES: Feature[] = [
@@ -11,17 +16,26 @@ const FEATURES: Feature[] = [
     { setting: 'ideCustomizations.markdownEditing.enabled', load: () => import('./features/markdown-editing/index.ts') },
 ];
 
+const activeStoppers = new Set<() => Promise<void>>();
+
 export function activate(context: vscode.ExtensionContext): void {
     const log = vscode.window.createOutputChannel('IDE Customizations', { log: true });
     // Push features before log so each feature can still log during disposal.
     context.subscriptions.push(...FEATURES.map((feature) => runFeature(feature, log, context.logUri)), log);
 }
 
+export async function deactivate(): Promise<void> {
+    const stoppers = [...activeStoppers];
+    activeStoppers.clear();
+    await Promise.allSettled(stoppers.map((stop) => stop()));
+}
+
 export function runFeature({ setting, load }: Feature, log: vscode.LogOutputChannel, logFolder: vscode.Uri): vscode.Disposable {
-    let running: vscode.Disposable | undefined;
+    let running: FeatureDisposable | undefined;
     let isDisposed = false;
     let generation = 0;
     let prepareController: AbortController | undefined;
+    let stopPromise: Promise<void> | undefined;
 
     // A feature that fails to start is logged here, so the others still run.
     const applySetting = async () => {
@@ -53,13 +67,33 @@ export function runFeature({ setting, load }: Feature, log: vscode.LogOutputChan
     const listener = vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(setting)) void applySetting();
     });
-    return new vscode.Disposable(() => {
+    const stopRunning = (): Promise<void> => {
+        if (stopPromise) return stopPromise;
         isDisposed = true;
         generation++;
         prepareController?.abort();
         prepareController = undefined;
         listener.dispose();
-        running?.dispose();
+        const current = running;
         running = undefined;
+        if (current?.stop) {
+            stopPromise = (async () => {
+                try {
+                    await current.stop!();
+                } finally {
+                    current.dispose();
+                    activeStoppers.delete(stopRunning);
+                }
+            })();
+        } else {
+            current?.dispose();
+            activeStoppers.delete(stopRunning);
+            stopPromise = Promise.resolve();
+        }
+        return stopPromise;
+    };
+    activeStoppers.add(stopRunning);
+    return new vscode.Disposable(() => {
+        void stopRunning();
     });
 }
