@@ -100,7 +100,7 @@ interface Bucket {
 }
 
 // The table is a small web page inside pictures, each for a few rows. Each row of the source shows the stretch of its picture that lies over its lines. The page picks the layout for the width it gets, because an extension cannot ask how wide the editor is. The cursor is a picture as well: the real one stays in the hidden source.
-export function createTableRenderer({ foreground, background, link, muted, cursor, selection, inactiveSelection, highlight }: { link: string; muted: string; cursor: string; selection: string; inactiveSelection: string } & Pick<CodeHighlighter, 'foreground' | 'background' | 'highlight'>): TableRenderer {
+export function createTableRenderer({ foreground, background, link, muted, cursor, selection, inactiveSelection, highlightBackground = 'color-mix(in srgb, #e5c07b 28%, transparent)', highlight }: { link: string; muted: string; cursor: string; selection: string; inactiveSelection: string; highlightBackground?: string } & Pick<CodeHighlighter, 'foreground' | 'background' | 'highlight'>): TableRenderer {
     // The narrowest and the widest editor that a table has a layout for.
     const [minColumns, maxColumns] = [10, MAX_COLUMNS];
     const MAX_CACHED_TABLES = 200;
@@ -710,7 +710,11 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     has('link') ? `color: ${link}` : color && `color: ${color.color}`,
                     (has('strong') || color?.isBold) && 'font-weight: bold',
                     (has('emphasis') || color?.isItalic) && 'font-style: italic',
-                    (has('link') || has('strikethrough')) && `text-decoration: ${has('link') ? 'underline' : ''} ${has('strikethrough') ? 'line-through' : ''}; text-underline-offset: 0.2em`,
+                    (has('link') || has('strikethrough') || has('underline')) && `text-decoration: ${has('link') || has('underline') ? 'underline' : ''} ${has('strikethrough') ? 'line-through' : ''}; text-underline-offset: 0.2em`,
+                    has('highlight') && `background: ${highlightBackground}; border-radius: 2px`,
+                    // Keep sub/sup at normal character width inside table SVGs so 1ch click targets stay aligned.
+                    has('subscript') && 'position: relative; top: 0.2em',
+                    has('superscript') && 'position: relative; top: -0.25em',
                 ].filter(Boolean).join('; ');
                 for (const { segment, index } of graphemeSegmenter.segment(text.slice(start, edges[i + 1]))) {
                     const at = start + index;
@@ -731,7 +735,7 @@ export function createTableRenderer({ foreground, background, link, muted, curso
                     const afterWindow = text.slice(at, Math.min(cell.to, at + 16));
                     const isShort = () => /[^\s|]*$/.exec(beforeWindow)![0].length + /^[^\s|]*/.exec(afterWindow)![0].length <= 12;
                     const isBreak = /[/-]/.test(segment) && !(segment === '/' && isShort()) && !/[\s|([{"'<-]/.test(before) && !/[/>-]/.test(after) && !(/\d/.test(after) && (segment === '-' || /\d/.test(before))) && !/(^|[\s|([{"'`])(-[^\s|`]*|[.~]+)$/.test(beforeWindow);
-                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: isBreak || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') });
+                    units.push({ at, end: at + segment.length, width, isSpace: isSpace && !isOuterSpace, canBreakAfter: isBreak || isOuterSpace, target: isPlain || segment === ' ' ? 'text' : 'box', html, css, isCode: has('inlineCode') || has('keyboard') });
                 }
             }
             return units;

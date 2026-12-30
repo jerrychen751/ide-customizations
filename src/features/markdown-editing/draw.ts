@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
 import type { FormulaRenderer } from './formula.ts';
 import type { CodeToken } from './highlighter.ts';
-import { computeHoverWidth, computeImageMaxWidth, type ImageSettings, type LocatedImage, readImageSettings } from './images.ts';
+import { computeEffectiveImageIndent } from './image-zones.ts';
+import { computeEffectiveMaxHeight, computeHoverWidth, computeImageMaxWidth, type ImageSettings, type LocatedImage, readImageSettings } from './images.ts';
 import { setLru, touchLru } from './lru.ts';
 import { type CodeBlock, findLineStart, growToSymbols, type HeadingKind, isTouching, ITEM_PREFIX, listTables, type Markup, type Selection, type Span, type Table } from './markup.ts';
 import { clampInt, FORMULA_SCALE, formatInlineFormula, HEADING_SIZES, injectCss, MUTED, readEditorTypography, type StyledMarkupKind, writeWidthLimit } from './styles.ts';
@@ -100,8 +101,10 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
     // In em.
     const lineHeight = metrics.lineHeight / fontSize;
     const isWrapped = wordWrap !== 'off';
+    const isViewportWrapped = wordWrap === 'on' || wordWrap === 'bounded';
 
     const hidden: Span[] = [];
+    const htmlHiddenStarts = new Set<number>();
     // The formulas in the text, by where they start, with their width in columns. The first character of each takes clicks.
     const formulaWidths = new Map<number, number>();
     const inlineFormulas: { markup: Markup; css: string }[] = [];
@@ -118,21 +121,22 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
         const counts = Array.from({ length: end.line - start.line + 1 }, (_line, i) => countSourceLines(document.lineAt(start.line + i).text, MAX_COLUMNS, metrics.tabSize));
         const widest = Math.max(...counts.map((line) => line.indexOf(1) + 1 || MAX_COLUMNS));
         const [middle, first, last] = [Math.floor((start.line + end.line) / 2), start.line - Math.ceil(freeAbove), end.line + Math.ceil(freeBelow)];
-        const anchors = [middle, first, last];
+        const hiddenAnchorLine = isInText ? start.line : middle;
+        const anchors = [hiddenAnchorLine, first, last];
         for (let line = first + 8; line < last; line += 8) anchors.push(line);
         const copy = copies.get(style) ?? 0;
         copies.set(style, copy + 1);
         const preferred: string[] = [];
         for (const line of new Set(anchors)) {
             // The line of a picture in the text only says that the picture is in view.
-            const css = `--copy: ${copy}; left: ${left}ch !important; width: 100cqw !important; ${metrics.styleContainer('.view-overlays')} ${style} ${isInText && line === middle ? 'display: none;' : writeByWidth(widest, metrics.rightMargin, (columns) => {
+            const css = `--copy: ${copy}; left: ${left}ch !important; width: 100cqw !important; ${metrics.styleContainer('.view-overlays')} ${style} ${isInText && line === hiddenAnchorLine ? 'display: none;' : writeByWidth(widest, metrics.rightMargin, (columns) => {
                 const rows = counts.map((line) => line[metrics.findWrapColumn(columns) - 1] ?? 1);
                 const above = line < start.line
                     ? line - start.line
                     : line <= end.line
                         ? rows.slice(0, line - start.line).reduce((sum, count) => sum + count, 0)
                         : rows.reduce((sum, count) => sum + count, 0) + (line - end.line - 1);
-                const total = isInText ? 1 : rows.reduce((sum, count) => sum + count, 0);
+                const total = isInText ? end.line - start.line + 1 : rows.reduce((sum, count) => sum + count, 0);
                 return place((total / 2 - above) * lineHeight, (total + freeAbove + freeBelow) * lineHeight);
             })}`;
             drawing.backgrounds.set(css, { range: new vscode.Range(line, 0, line, 0), preferred: [...preferred] });
@@ -190,39 +194,82 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
         } else if (kind === 'imageBlock' || kind === 'image') {
             const image = markup.address ? locateImage?.(document, markup.address) : undefined;
             if (kind === 'image') {
-                addTo(drawing.markup, kind, { range, hoverMessage: image && buildImageHover(image, imageSettings) });
-                addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
+                if (markup.iconAt !== undefined && markup.iconTo !== undefined) {
+                    addTo(drawing.markup, kind, { range: toRange({ from: markup.iconAt, to: markup.iconTo }), hoverMessage: image && buildImageHover(image, imageSettings) });
+                    addTo(drawing.markup, kind, { range: toRange({ from: markup.iconAt, to: markup.iconAt }), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
+                } else {
+                    addTo(drawing.markup, kind, { range, hoverMessage: image && buildImageHover(image, imageSettings) });
+                    addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '▣\u00a0', color: MUTED } } });
+                }
                 continue;
             }
             if (!image) continue;
             if (hasImageZones) {
                 // Full-size image renders in the CommentThread ViewZone below this line; hide raw source while cursor is away.
                 hidden.push(markup);
+                if (markup.isHtml) htmlHiddenStarts.add(markup.from);
                 continue;
             }
             // Fallback when CommentZoneWidgets are disabled: borrow asymmetric blank lines above and below, plus hover preview.
+            const hint = markup.imageHint;
             addTo(drawing.markup, kind, { range, hoverMessage: buildImageHover(image, imageSettings) });
-            const cappedWidth = computeImageMaxWidth(image.size, imageSettings);
-            const maxHeightFromCap = imageSettings.imageMaxHeight > 0 ? imageSettings.imageMaxHeight / fontSize : Infinity;
+            const cappedWidth = computeImageMaxWidth(image.size, imageSettings, hint);
+            const effectiveMaxHeight = computeEffectiveMaxHeight(imageSettings, hint);
+            const maxHeightFromCap = effectiveMaxHeight > 0 ? effectiveMaxHeight / fontSize : Infinity;
             const maxFallbackHeight = image.size && cappedWidth !== undefined
                 ? Math.min(maxHeightFromCap, (cappedWidth * (image.size.height / image.size.width)) / fontSize)
                 : maxHeightFromCap;
             const maxFallbackWidth = cappedWidth !== undefined
                 ? cappedWidth / fontSize
                 : imageSettings.imageMaxWidth > 0 ? imageSettings.imageMaxWidth / fontSize : Infinity;
-            const { above, below } = measureBlankSpace(range.start.line, document);
+            const { above, below } = measureBlankSpace(range.start.line, document, range.end.line);
+            const spanLines = range.end.line - range.start.line + 1;
             const measureHeight = (room: number) => Math.min(room - 0.5, maxFallbackHeight);
-            const height = measureHeight((1 + above + below) * lineHeight);
+            const height = measureHeight((spanLines + above + below) * lineHeight);
             const displayWidth = Math.min(height * Math.min(6, image.size ? image.size.width / image.size.height : 6), maxFallbackWidth);
-            const top = ((1 + below - above) / 2) * lineHeight - height / 2;
-            const background = `background: url("${image.cssAddress}") left center / contain no-repeat;`;
+            const top = ((spanLines + below - above) / 2) * lineHeight - height / 2;
+            const align = isViewportWrapped ? hint?.align : undefined;
+            const alignPos = align === 'center' ? 'center' : align === 'right' ? 'right center' : 'left center';
+            const background = `background: url("${image.cssAddress}") ${alignPos} / contain no-repeat;`;
+            const availWidth = `calc(100cqw - ${metrics.rightMargin}px)`;
+            const pctWidth = hint?.widthPercent !== undefined ? `calc((100cqw - ${metrics.rightMargin}px) * ${hint.widthPercent / 100})` : undefined;
+            const inlineWidths = [`${displayWidth}em`, ...(align ? [availWidth] : []), ...(pctWidth ? [pctWidth] : [])];
+            const inlineBoxWidth = inlineWidths.length === 1 ? inlineWidths[0] : `min(${inlineWidths.join(', ')})`;
+            const inlineMarginLeft = align === 'center'
+                ? ` calc((${availWidth} - ${inlineBoxWidth}) / 2)`
+                : align === 'right'
+                    ? ` calc(${availWidth} - ${inlineBoxWidth})`
+                    : '';
+            if (align || pctWidth) {
+                // Establish .view-lines container queries on a real element selector (slot 1), since :has(&) inside ::before never matches.
+                addTo(drawing.sized, metrics.styleContainer('.view-lines'), { range: toRange({ from: markup.from, to: markup.from + 1 }) });
+            }
             // The margins let the picture reach over the blank lines around it without pushing its own line down.
-            const css = `display: inline-block; vertical-align: top; width: ${displayWidth}em; height: ${height}em; margin: ${top}em 0 ${lineHeight - height - top}em; ${background}`;
+            const css = `display: inline-block; vertical-align: top; width: ${inlineBoxWidth}; height: ${height}em; margin: ${top}em 0 ${lineHeight - height - top}em${inlineMarginLeft}; ${background}`;
             hidden.push(markup);
+            if (markup.isHtml) htmlHiddenStarts.add(markup.from);
             addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: '', ...injectCss(css) } } });
-            const left = countColumns(document.lineAt(range.start.line).text.slice(0, range.start.character), metrics.tabSize);
-            const maxOverlayWidth = imageSettings.imageMaxWidth > 0 ? ` max-width: ${imageSettings.imageMaxWidth}px !important;` : '';
-            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle + ((below - above) / 2) * lineHeight - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;${maxOverlayWidth}`, { above, below });
+            const left = align === 'center' || align === 'right'
+                ? 0
+                : computeEffectiveImageIndent(document.lineAt(range.start.line).text, range.start.character, metrics.tabSize, markup);
+            const pixelCap = cappedWidth !== undefined
+                ? `${cappedWidth}px`
+                : imageSettings.imageMaxWidth > 0 ? `${imageSettings.imageMaxWidth}px` : undefined;
+            let overlayWidthCss = '';
+            if (align === 'center' || align === 'right') {
+                const overlayWidths = [availWidth, ...(pixelCap ? [pixelCap] : []), ...(pctWidth ? [pctWidth] : [])];
+                const overlayBoxWidth = overlayWidths.length === 1 ? overlayWidths[0] : `min(${overlayWidths.join(', ')})`;
+                const overlayLeft = align === 'center'
+                    ? `calc((${availWidth} - ${overlayBoxWidth}) / 2)`
+                    : `calc(${availWidth} - ${overlayBoxWidth})`;
+                overlayWidthCss = ` width: ${overlayBoxWidth} !important; left: ${overlayLeft} !important;`;
+            } else {
+                const caps = [...(pixelCap ? [pixelCap] : []), ...(pctWidth ? [pctWidth] : [])];
+                if (caps.length > 0) {
+                    overlayWidthCss = ` max-width: ${caps.length === 1 ? caps[0] : `min(${caps.join(', ')})`} !important;`;
+                }
+            }
+            drawOverLines(range, left, background, true, (middle, room) => `top: ${middle + ((below - above) / 2) * lineHeight - measureHeight(room) / 2}em; height: ${measureHeight(room)}em !important;${overlayWidthCss}`, { above, below });
         } else if (kind === 'tableRow') {
             const table = markup.table!;
             if (sourceTables.includes(table) || table.rows.length > 200 || table.alignments.length > 30 || table.to - table.from > 50_000) continue;
@@ -282,11 +329,23 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
             addTo(drawing.markup, kind, { range: toPictureRange(markup), renderOptions: { before: { contentText: markup.code!.language, ...injectCss(`color: var(--vscode-editor-foreground); opacity: 0.8; ${lift}`) } } });
         } else if (kind.startsWith('heading')) {
             headings.push(markup);
+        } else if (kind === 'alignCenter' || kind === 'alignRight') {
+            if (isViewportWrapped) {
+                const align = kind === 'alignCenter' ? 'center' : 'right';
+                const justify = kind === 'alignCenter' ? 'safe center' : 'safe flex-end';
+                // Keep .view-line > span at left: 0 with full viewport width so Monaco's line-width hit-test reaches centered/right-aligned text.
+                addTo(drawing.sized, `${metrics.styleContainer('.view-lines')} .view-line > span:has(> &) { width: fit-content !important; min-width: calc(100cqw - ${metrics.rightMargin}px) !important; text-align: ${align} !important; justify-content: ${justify} !important; }`, { range });
+                addTo(drawing.markup, 'formulaLine', { range });
+            }
         } else if (kind === 'hidden') {
             hidden.push(markup);
+            if (markup.isHtml) {
+                htmlHiddenStarts.add(markup.from);
+                if (text[markup.from] === ' ' || text[markup.from] === '\t') addTo(drawing.markup, 'formulaLine', { range });
+            }
         } else if (kind === 'inlineCode' && !cursors.some((cursor) => isTouching(cursor, markup))) {
             // Where another symbol touches the hidden ones of the code, VS Code can measure only the letters.
-            const marks = /^`+/.exec(text.slice(markup.from, markup.to))![0].length;
+            const marks = markup.isHtml ? 0 : (/^`+/.exec(text.slice(markup.from, markup.to))?.[0].length ?? 0);
             addTo(drawing.markup, kind, { range: toRange({ from: markup.from + marks, to: markup.to - marks }) });
         } else if (kind === 'quoteLine') {
             addTo(drawing.markup, kind, { range });
@@ -294,7 +353,7 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
         } else if (kind === 'bullet' || kind === 'openTask' || kind === 'doneTask') {
             addTo(drawing.markup, kind, { range: toPictureRange(markup) });
         } else if (kind === 'lineBreak') {
-            continue;
+            if (markup.source) addTo(drawing.markup, kind, { range: toPictureRange(markup) });
         } else {
             addTo(drawing.markup, kind as StyledMarkupKind, { range });
         }
@@ -333,11 +392,11 @@ export function drawMarkup({ document, markups, selections, settled, lines, targ
         return css;
     };
     // The symbols of a heading that take little room count whether they show or not, so the size stays the same when the cursor comes.
-    const headingGaps = gaps.filter(({ from }) => formulaWidths.has(from) || text[from] === ']');
+    const headingGaps = gaps.filter(({ from }) => formulaWidths.has(from) || text[from] === ']' || htmlHiddenStarts.has(from));
     for (const markup of headings) {
         const { kind, from } = markup;
-        // The line under a heading, as in another way to write one, is not a part of its text.
-        const to = /^#{1,6}\s/.test(text.slice(from, from + 7)) ? markup.to : text.lastIndexOf('\n', markup.to - 1);
+        // The line under a Setext heading is not a part of its text.
+        const to = markup.isSetext ? text.lastIndexOf('\n', markup.to - 1) : markup.to;
         const [size] = writeInLines({ from, to }, headingGaps, kind, (lines, start, end) => {
             const indent = lines.measure(0, start);
             const sizes = Object.values(HEADING_SIZES).filter((size) => size <= HEADING_SIZES[kind as HeadingKind]);
@@ -469,6 +528,8 @@ function readTrimmedLine(document: { lineCount: number; lineAt: (line: number) =
     return line >= 0 && line < document.lineCount ? document.lineAt(line).text.trim() : undefined;
 }
 
+const IMAGE_LINE_PREFIX = /^(?:!\[|(?:<(?:p|div|center|figure|picture|details|a)\b[^>]*>\s*)*<img\b)/i;
+
 // How much of each blank line around something on lines of its own it can take, as a part of the line.
 function measureFree(first: number, last: number, document: vscode.TextDocument): number {
     // The lines between the paragraphs of a quote have a > and nothing else.
@@ -479,31 +540,31 @@ function measureFree(first: number, last: number, document: vscode.TextDocument)
         if (!blankPattern.test(readTrimmedLine(document, blank) ?? 'none')) return 0;
         const stripped = neighbor.replace(ITEM_PREFIX, '');
         // A blank line between two pictures or formulas is shared by both, and a block of code can reach a little into the one above it.
-        return stripped.startsWith('![') || stripped.startsWith('$$') || neighbor.endsWith('$$') ? 0.5 : /^(?:```|~~~)/.test(stripped) ? 0.75 : 1;
+        return IMAGE_LINE_PREFIX.test(stripped) || stripped.startsWith('$$') || neighbor.endsWith('$$') ? 0.5 : /^(?:```|~~~)/.test(stripped) ? 0.75 : 1;
     });
     return Math.min(above, below);
 }
 
 // Counts consecutive blank lines above and below an image line (up to 6 each) for fallback rendering when inline CommentZoneWidgets are disabled.
-export function measureBlankSpace(line: number, document: { lineCount: number; lineAt: (line: number) => { text: string } }): { above: number; below: number } {
+export function measureBlankSpace(line: number, document: { lineCount: number; lineAt: (line: number) => { text: string } }, endLine = line): { above: number; below: number } {
     const current = readTrimmedLine(document, line);
     if (current === undefined) return { above: 0, below: 0 };
     const isQuoted = current.startsWith('>');
     const blankPattern = isQuoted ? /^[\s>]*$/ : /^$/;
     const maxBorrow = 6;
-    const countSide = (step: -1 | 1): number => {
+    const countSide = (origin: number, step: -1 | 1): number => {
         let count = 0;
         // Scan up to 2 * maxBorrow blank lines so two adjacent images sharing up to 12 blank lines still split the space without overlapping.
-        while (count < maxBorrow * 2 && blankPattern.test(readTrimmedLine(document, line + step * (count + 1)) ?? 'none')) count++;
+        while (count < maxBorrow * 2 && blankPattern.test(readTrimmedLine(document, origin + step * (count + 1)) ?? 'none')) count++;
         if (count === 0) return 0;
-        const beyond = readTrimmedLine(document, line + step * (count + 1)) ?? '';
+        const beyond = readTrimmedLine(document, origin + step * (count + 1)) ?? '';
         const stripped = beyond.replace(ITEM_PREFIX, '');
-        if (stripped.startsWith('![')) return Math.min(maxBorrow, count / 2);
+        if (IMAGE_LINE_PREFIX.test(stripped)) return Math.min(maxBorrow, count / 2);
         if (stripped.startsWith('$$') || beyond.endsWith('$$')) return Math.min(maxBorrow, count === 1 ? 0.5 : count - 1);
         if (/^(?:```|~~~)/.test(stripped)) return Math.min(maxBorrow, count - 0.25);
         return Math.min(maxBorrow, count);
     };
-    return { above: countSide(-1), below: countSide(1) };
+    return { above: countSide(line, -1), below: countSide(endLine, 1) };
 }
 
 // Some lines as they are drawn. All places are counted from the start of the lines.

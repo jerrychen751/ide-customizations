@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
-import { computeImageMaxWidth, type ImageSettings, type ImageSize, type LocatedImage, readImageSettings } from './images.ts';
-import type { Markup } from './markup.ts';
+import { computeEffectiveMaxHeight, computeImageMaxWidth, type ImageSettings, type ImageSize, type LocatedImage, readImageSettings } from './images.ts';
+import { type ImageHint, ITEM_PREFIX, type Markup } from './markup.ts';
 import { createCssRule, injectOverlayCss, readEditorTypography, VIEWPORT_MARGIN } from './styles.ts';
 import { countColumns } from './table-layout.ts';
 
@@ -14,6 +14,7 @@ interface ImageZoneTarget {
     iconUriString: string;
     imageKey: string;
     size?: ImageSize;
+    hint?: ImageHint;
     fontSize: number;
     compensation: number;
     settings: ImageSettings;
@@ -70,14 +71,20 @@ export function computeImageIndent(prefix: string, tabSize: number): number {
 }
 
 // Encodes only CSS sizing, alignment, and local-file revision into a safe ASCII key for aria-label matching.
-export function buildImageKey(size: ImageSize | undefined, settings: ImageSettings, indent: number, fontSize: number, compensation: number, revision = 0): string {
+export function buildImageKey(size: ImageSize | undefined, settings: ImageSettings, indent: number, fontSize: number, compensation: number, revision = 0, hint?: ImageHint): string {
     const rev = revision > 0 ? `-r${revision}` : '';
-    const maxWidth = computeImageMaxWidth(size, settings);
+    const alignPart = hint?.align === 'center' ? '-ac' : hint?.align === 'right' ? '-ar' : '';
+    const hwPart = hint?.width !== undefined ? `-hw${Math.round(hint.width)}` : '';
+    const hhPart = hint?.height !== undefined ? `-hh${Math.round(hint.height)}` : '';
+    const hpPart = hint?.widthPercent !== undefined ? `-hp${String(Math.round(hint.widthPercent * 10) / 10).replace('.', 'p')}` : '';
+    const hintSuffix = `${alignPart}${hwPart}${hhPart}${hpPart}`;
+    const maxWidth = computeImageMaxWidth(size, settings, hint);
     if (size && maxWidth !== undefined) {
-        const cap = settings.imageMaxHeight > 0 ? `-m${settings.imageMaxHeight}` : '';
-        return `s-${Math.round(size.width)}x${Math.round(size.height)}-w${maxWidth}${cap}-i${indent}-f${fontSize}-c${compensation}${rev}`;
+        const cap = computeEffectiveMaxHeight(settings, hint);
+        const capPart = cap > 0 ? `-m${cap}` : '';
+        return `s-${Math.round(size.width)}x${Math.round(size.height)}-w${maxWidth}${capPart}-i${indent}-f${fontSize}-c${compensation}${hintSuffix}${rev}`;
     }
-    return `u-w${settings.imageMaxWidth}-h${settings.imageMaxHeight}-i${indent}-f${fontSize}-c${compensation}${rev}`;
+    return `u-w${settings.imageMaxWidth}-h${settings.imageMaxHeight}-i${indent}-f${fontSize}-c${compensation}${hintSuffix}${rev}`;
 }
 
 interface ReconciliationEntry {
@@ -536,8 +543,9 @@ function collectImageTargets(document: vscode.TextDocument, editors: readonly vs
     for (const markup of markups) {
         if (markup.kind !== 'imageBlock' || !markup.address) continue;
         const address = markup.address;
-        const pos = document.positionAt(markup.from);
-        const line = pos.line;
+        const startPos = document.positionAt(markup.from);
+        const endPos = document.positionAt(markup.to);
+        const line = endPos.line;
         // Defer fetching remote https images far from the viewport until their area is drawn, while keeping already-tracked ones stable.
         const image = locateImage(
             document,
@@ -545,8 +553,10 @@ function collectImageTargets(document: vscode.TextDocument, editors: readonly vs
             () => trackedAddresses.has(address) || editors.some(({ visibleRanges }) => visibleRanges.some(({ start, end }) => line >= start.line - VIEWPORT_MARGIN && line <= end.line + VIEWPORT_MARGIN)),
         );
         if (!image) continue;
-        const indent = computeImageIndent(document.lineAt(line).text.slice(0, pos.character), tabSize);
-        const imageKey = buildImageKey(image.size, settings, indent, fontSize, compensation, image.revision);
+        const startLineText = document.lineAt(startPos.line).text;
+        const indent = computeEffectiveImageIndent(startLineText, startPos.character, tabSize, markup);
+        const hint = markup.imageHint;
+        const imageKey = buildImageKey(image.size, settings, indent, fontSize, compensation, image.revision, hint);
         targets.push({
             line,
             indent,
@@ -555,12 +565,26 @@ function collectImageTargets(document: vscode.TextDocument, editors: readonly vs
             iconUriString: image.iconUri.toString(),
             imageKey,
             size: image.size,
+            hint,
             fontSize,
             compensation,
             settings,
         });
     }
     return targets;
+}
+
+export function computeEffectiveImageIndent(startLineText: string, startChar: number, tabSize: number, markup: Pick<Markup, 'isHtml' | 'imageHint'>): number {
+    const isHtmlOrAligned = Boolean(markup.isHtml || markup.imageHint?.align === 'center' || markup.imageHint?.align === 'right');
+    if (!isHtmlOrAligned) return computeImageIndent(startLineText.slice(0, startChar), tabSize);
+    const prefix = ITEM_PREFIX.exec(startLineText)?.[0] ?? '';
+    if (!prefix || !/[>\-*+\d]/.test(prefix)) return 0;
+    if (/^[\s>]+$/.test(prefix)) {
+        const lastGt = prefix.lastIndexOf('>');
+        const normalized = prefix.slice(0, prefix[lastGt + 1] === ' ' ? lastGt + 2 : lastGt + 1);
+        return computeImageIndent(normalized, tabSize);
+    }
+    return computeImageIndent(prefix, tabSize);
 }
 
 function writeBaseChromeCss(): string {
@@ -585,21 +609,39 @@ function writeBaseChromeCss(): string {
         ${IMAGE_ZONE} .comment-additional-actions-container:not(&) { display: none !important; }
         ${IMAGE_ZONE} .body:not(&) { background: transparent !important; border: none !important; margin: 0 !important; padding: 4px 0 1px 0 !important; min-height: 1px !important; height: auto !important; display: block !important; overflow: visible !important; pointer-events: none !important; }
         ${IMAGE_ZONE} .comments-container:not(&),
-        ${IMAGE_ZONE} .avatar-container:not(&) { background: transparent !important; border: none !important; box-shadow: none !important; margin: 0 !important; padding: 0 !important; display: block !important; overflow: visible !important; pointer-events: none !important; animation: none !important; }
+        ${IMAGE_ZONE} .avatar-container:not(&) { background: transparent !important; border: none !important; box-shadow: none !important; margin: 0 !important; padding: 0 !important; width: 100% !important; display: block !important; overflow: visible !important; pointer-events: none !important; animation: none !important; }
         ${IMAGE_ZONE} .review-comment:not(&) { background: transparent !important; border: none !important; box-shadow: none !important; margin-top: 0 !important; margin-left: 0 !important; margin-right: 0 !important; padding-top: 0 !important; padding-right: 0 !important; padding-bottom: 0 !important; display: block !important; overflow: visible !important; pointer-events: none !important; animation: none !important; }
     `;
 }
 
-function writePerImageCss({ imageKey, indent, fontSize, compensation, size, settings }: ImageZoneTarget): string {
+function writePerImageCss({ imageKey, indent, fontSize, compensation, size, hint, settings }: ImageZoneTarget): string {
     const comment = `${IMAGE_ZONE} .review-comment[aria-label^="${IMAGE_AUTHOR_PREFIX}${imageKey};"]`;
-    const maxWidth = computeImageMaxWidth(size, settings);
-    const maxHeightRule = settings.imageMaxHeight > 0 ? `max-height: ${settings.imageMaxHeight}px !important;` : 'max-height: none !important;';
-    const imageRules = size && maxWidth !== undefined
-        ? `width: min(${maxWidth}px, 100%) !important; height: auto !important; aspect-ratio: ${size.width} / ${size.height} !important; max-width: 100% !important; ${maxHeightRule}`
-        : `width: auto !important; height: auto !important; aspect-ratio: auto !important; max-width: ${settings.imageMaxWidth > 0 ? `min(${settings.imageMaxWidth}px, 100%)` : '100%'} !important; ${maxHeightRule}`;
+    const maxWidth = computeImageMaxWidth(size, settings, hint);
+    const maxHeight = computeEffectiveMaxHeight(settings, hint);
+    const maxHeightRule = maxHeight > 0 ? `max-height: ${maxHeight}px !important;` : 'max-height: none !important;';
+    const pctLimit = hint?.widthPercent !== undefined ? `${hint.widthPercent}%` : '100%';
+    let imageRules: string;
+    if (size && maxWidth !== undefined) {
+        imageRules = `width: min(${maxWidth}px, ${pctLimit}) !important; height: auto !important; aspect-ratio: ${size.width} / ${size.height} !important; max-width: ${pctLimit} !important; ${maxHeightRule}`;
+    } else if (maxWidth !== undefined) {
+        const aspect = hint?.width !== undefined && hint?.height !== undefined
+            ? `aspect-ratio: ${hint.width} / ${hint.height} !important;`
+            : 'aspect-ratio: auto !important;';
+        imageRules = `width: min(${maxWidth}px, ${pctLimit}) !important; height: auto !important; ${aspect} max-width: ${pctLimit} !important; ${maxHeightRule}`;
+    } else if (hint?.widthPercent !== undefined) {
+        const widthBound = settings.imageMaxWidth > 0 ? `min(${settings.imageMaxWidth}px, ${pctLimit})` : pctLimit;
+        imageRules = `width: ${widthBound} !important; height: auto !important; aspect-ratio: auto !important; max-width: ${widthBound} !important; ${maxHeightRule}`;
+    } else {
+        imageRules = `width: auto !important; height: auto !important; aspect-ratio: auto !important; max-width: ${settings.imageMaxWidth > 0 ? `min(${settings.imageMaxWidth}px, 100%)` : '100%'} !important; ${maxHeightRule}`;
+    }
+    const alignRules = hint?.align === 'center'
+        ? 'margin-left: auto !important; margin-right: auto !important; object-position: center !important;'
+        : hint?.align === 'right'
+            ? 'margin-left: auto !important; margin-right: 0 !important; object-position: right center !important;'
+            : 'object-position: left center !important;';
     return `
         ${comment}:not(&) { box-sizing: border-box !important; padding-left: ${indent}ch !important; margin-bottom: -${compensation}px !important; font: ${fontSize}px var(--monaco-monospace-font) !important; }
-        ${comment} img.avatar:not(&) { ${imageRules} border-radius: 4px !important; object-fit: contain !important; display: block !important; pointer-events: none !important; }
+        ${comment} img.avatar:not(&) { ${imageRules} ${alignRules} border-radius: 4px !important; object-fit: contain !important; display: block !important; pointer-events: none !important; }
     `;
 }
 

@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { setLru, touchLru } from './lru.ts';
+import type { ImageHint } from './markup.ts';
 import { clampInt } from './styles.ts';
 
 export type RemoteImagesPolicy = 'off' | 'trustedWorkspaces' | 'always';
@@ -53,11 +54,40 @@ function readRemoteImagesPolicy(): RemoteImagesPolicy {
     return raw === 'off' || raw === 'always' ? raw : 'trustedWorkspaces';
 }
 
-// Computes the target CSS max-width in pixels for a known natural size without upscaling past natural dimensions.
-export function computeImageMaxWidth(size: ImageSize | undefined, { imageMaxHeight, imageMaxWidth }: ImageSettings): number | undefined {
-    if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height) || size.width <= 0 || size.height <= 0) return undefined;
-    let maxWidth = imageMaxWidth > 0 ? Math.min(size.width, imageMaxWidth) : size.width;
-    if (imageMaxHeight > 0) maxWidth = Math.min(maxWidth, Math.floor(imageMaxHeight * (size.width / size.height)));
+// Computes the effective max-height in pixels, honoring any explicit HTML height attribute capped by user settings.
+export function computeEffectiveMaxHeight({ imageMaxHeight }: ImageSettings, hint?: ImageHint): number {
+    const htmlHeight = hint?.height !== undefined && Number.isFinite(hint.height) && hint.height > 0 ? Math.floor(hint.height) : 0;
+    if (htmlHeight > 0) return imageMaxHeight > 0 ? Math.min(imageMaxHeight, htmlHeight) : htmlHeight;
+    return imageMaxHeight;
+}
+
+// Computes the target CSS max-width in pixels for a known natural size (or explicit HTML width), without upscaling Markdown images past natural dimensions.
+export function computeImageMaxWidth(size: ImageSize | undefined, { imageMaxHeight, imageMaxWidth }: ImageSettings, hint?: ImageHint): number | undefined {
+    const htmlWidth = hint?.width !== undefined && Number.isFinite(hint.width) && hint.width > 0 ? Math.floor(hint.width) : undefined;
+    const htmlHeight = hint?.height !== undefined && Number.isFinite(hint.height) && hint.height > 0 ? Math.floor(hint.height) : undefined;
+    const capWidth = imageMaxWidth > 0 ? imageMaxWidth : Infinity;
+    const capHeight = imageMaxHeight > 0 ? imageMaxHeight : Infinity;
+    const limitWidth = htmlWidth !== undefined ? Math.min(htmlWidth, capWidth) : capWidth;
+    const limitHeight = htmlHeight !== undefined ? Math.min(htmlHeight, capHeight) : capHeight;
+
+    if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height) || size.width <= 0 || size.height <= 0) {
+        if (htmlWidth !== undefined) {
+            let maxWidth = limitWidth;
+            if (htmlHeight !== undefined && Number.isFinite(limitHeight)) {
+                maxWidth = Math.min(maxWidth, Math.floor(limitHeight * (htmlWidth / htmlHeight)));
+            }
+            return Math.max(1, Math.floor(maxWidth));
+        }
+        return undefined;
+    }
+
+    const ratio = size.width / size.height;
+    let maxWidth = htmlWidth !== undefined
+        ? limitWidth
+        : htmlHeight !== undefined
+            ? Math.min(limitWidth, Math.floor(limitHeight * ratio))
+            : Math.min(size.width, limitWidth);
+    if (Number.isFinite(limitHeight)) maxWidth = Math.min(maxWidth, Math.floor(limitHeight * ratio));
     return Math.max(1, Math.floor(maxWidth));
 }
 
@@ -344,7 +374,7 @@ export function createImageLocator(onFound: () => void, options: ImageLocatorOpt
     return { locate, dispose };
 }
 
-function isUriWithinRoot(root: vscode.Uri, candidate: vscode.Uri): boolean {
+export function isUriWithinRoot(root: vscode.Uri, candidate: vscode.Uri): boolean {
     if (root.scheme !== candidate.scheme || root.authority !== candidate.authority) return false;
     const rootPath = root.path.replace(/\/+$/, '');
     return candidate.path === rootPath || candidate.path.startsWith(`${rootPath}/`);

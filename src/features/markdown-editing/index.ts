@@ -390,6 +390,7 @@ export function activate(log: vscode.LogOutputChannel): vscode.Disposable {
             link: theme.colors['textLink.foreground'] ?? (theme.type === 'light' ? '#006ab1' : '#3794ff'),
             muted: theme.colors['descriptionForeground'] ?? (theme.type === 'light' ? '#717171' : `color-mix(in srgb, ${next.foreground} 70%, transparent)`),
             cursor: theme.colors['editorCursor.foreground'] ?? (theme.type === 'light' ? '#000000' : '#aeafad'),
+            highlightBackground: theme.type === 'light' ? 'color-mix(in srgb, #f5c518 35%, transparent)' : 'color-mix(in srgb, #e5c07b 28%, transparent)',
             selection,
             inactiveSelection: theme.colors['editor.inactiveSelectionBackground'] ?? `color-mix(in srgb, ${selection} 50%, transparent)`,
             ...next,

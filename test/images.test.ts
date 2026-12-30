@@ -248,7 +248,7 @@ registerHooks({
     },
 });
 
-const { computeHoverWidth, computeImageMaxWidth, createImageLocator, readImageSettings, readImageSize, stripLocalQueryAndFragment } = await import('../src/features/markdown-editing/images.ts');
+const { computeEffectiveMaxHeight, computeHoverWidth, computeImageMaxWidth, createImageLocator, readImageSettings, readImageSize, stripLocalQueryAndFragment } = await import('../src/features/markdown-editing/images.ts');
 const {
     buildImageKey,
     canUseInlineCommentZones,
@@ -1163,4 +1163,183 @@ test('createImageLocator blocks SSRF, untrusted remote fetches, untrusted local 
         globalThis.fetch = originalFetch;
         await rm(tempDir, { recursive: true, force: true });
     }
+});
+
+test('HTML image sizing, alignment, ViewZones, fallback mode, and drawMarkup HTML handling', () => {
+    // computeImageMaxWidth & computeEffectiveMaxHeight with HTML hints.
+    const defaultSettings = { imageMaxHeight: 600, imageMaxWidth: 0 };
+    assert.equal(computeImageMaxWidth({ width: 786, height: 496 }, defaultSettings, { width: 350, height: 200 }), 316);
+    assert.equal(computeImageMaxWidth({ width: 2526, height: 1572 }, defaultSettings, { width: 350, height: 250 }), 350);
+    assert.equal(computeImageMaxWidth({ width: 1400, height: 800 }, defaultSettings, { width: 900 }), 900);
+    assert.equal(computeImageMaxWidth({ width: 24, height: 24 }, defaultSettings, { width: 100 }), 100);
+    assert.equal(computeImageMaxWidth({ width: 800, height: 1600 }, defaultSettings, { height: 200 }), 100);
+    assert.equal(computeImageMaxWidth(undefined, defaultSettings, { width: 350, height: 200 }), 350);
+    // Unknown natural size with explicit width+height must clamp width when imageMaxHeight caps height.
+    assert.equal(computeImageMaxWidth(undefined, { imageMaxHeight: 200, imageMaxWidth: 0 }, { width: 800, height: 400 }), 400);
+    assert.equal(computeImageMaxWidth({ width: 1400, height: 800 }, { imageMaxHeight: 600, imageMaxWidth: 500 }, { width: 900 }), 500);
+    assert.equal(computeEffectiveMaxHeight(defaultSettings, { height: 200 }), 200);
+    assert.equal(computeEffectiveMaxHeight({ imageMaxHeight: 150, imageMaxWidth: 0 }, { height: 200 }), 150);
+
+    // buildImageKey encodes HTML hints cleanly and remains identical when hint is absent.
+    const baseKey = buildImageKey({ width: 786, height: 496 }, defaultSettings, 0, 12, 35);
+    const hintedKey = buildImageKey({ width: 786, height: 496 }, defaultSettings, 0, 12, 35, 0, { width: 350, height: 200, align: 'center' });
+    assert.notEqual(baseKey, hintedKey);
+    assert.match(hintedKey, /-ac-hw350-hh200$/);
+
+    // createImageZones handles single-line <p align="center"><img ...></p>, multi-line <img>, and live width/align edits.
+    configStore.clear();
+    configStore.set('comments', { visible: true });
+    configStore.set('ideCustomizations.markdownEditing', defaultSettings);
+    configStore.set('editor', { fontSize: 12, lineHeight: 18, tabSize: 4, wordWrap: 'on' });
+    createdDecorationTypes.length = 0;
+    visibleTextEditors.length = 0;
+    openTextDocuments.length = 0;
+
+    const imgUri = MockUri.file('/notes/logo.png');
+    const locateImage = () => ({ uri: imgUri.toString(), cssAddress: imgUri.toString(), iconUri: imgUri as unknown as never, size: { width: 786, height: 496 }, revision: 0 });
+    const zones = createImageZones({ parseDocument: (doc) => collectMarkup(doc.getText()), locateImage });
+    const controller = createdControllers[0];
+    const startThreadCount = controller.threads.length;
+    try {
+        const docUri = MockUri.file('/notes/html.md');
+        const text = '<p align="center"><img src="logo.png" width="350" height="200"></p>\n\n<img\n  src="logo.png"\n  width="50%"\n/>';
+        const editor = createMockEditor(docUri, text, { version: 1 });
+        visibleTextEditors.push(editor);
+        openTextDocuments.push(editor.document);
+        zones.sync(visibleTextEditors as never);
+
+        const thread1 = controller.threads[startThreadCount];
+        const thread2 = controller.threads[startThreadCount + 1];
+        assert.equal(thread1.range.start.line, 0);
+        // Multi-line <img> anchors on its closing line (line 5) so source reveals above the image.
+        assert.equal(thread2.range.start.line, 5);
+        // Single-line <p align="center"><img ...></p> must compute 0ch indent, not 18ch.
+        const name1 = (thread1.comments[0] as { author: { name: string } }).author.name;
+        assert.match(name1, /-i0-f12-c35-ac-hw350-hh200;$/);
+        const cssRules = createdDecorationTypes.map(({ options }) => (options as { textDecoration?: string }).textDecoration ?? '');
+        assert.ok(cssRules.some((css) => css.includes('margin-left: auto !important; margin-right: auto !important;')));
+        assert.ok(cssRules.some((css) => css.includes('50%')));
+
+        // Editing width/align in place updates the existing thread without creating a new one.
+        const countBeforeEdit = controller.threads.length;
+        const edited = createMockEditor(docUri, '<p align="right"><img src="logo.png" width="400"></p>', { version: 2 });
+        visibleTextEditors[0] = edited;
+        openTextDocuments[0] = edited.document;
+        zones.sync(visibleTextEditors as never);
+        assert.equal(controller.threads.length, countBeforeEdit);
+        assert.match((thread1.comments[0] as { author: { name: string } }).author.name, /-ar-hw400;$/);
+        assert.equal(thread2.disposed, true);
+    } finally {
+        zones.dispose();
+        visibleTextEditors.length = 0;
+        openTextDocuments.length = 0;
+    }
+
+    // drawMarkup handles centered HTML, HTML <code> with literal backticks, HTML headings, mid-line <br>, and wordWrap: off.
+    const htmlDocText = '<p align="center">\n  <a href="https://example.com">Join</a>\n</p>\n\n<h1>Title</h1>\n\n<p><code>`tick`</code> and a<br>b and c<br>\nd</p>';
+    const htmlEditor = createMockEditor(MockUri.file('/notes/draw.md'), htmlDocText);
+    const allLines = { from: 0, to: htmlEditor.document.lineCount - 1 };
+    const drawnWrapOn = drawMarkup({
+        document: htmlEditor.document as never,
+        markups: collectMarkup(htmlDocText),
+        selections: [],
+        settled: [],
+        lines: allLines,
+        targetLines: allLines,
+        renderers: { hasImageZones: () => true },
+    });
+    assert.ok([...drawnWrapOn.sized.keys()].some((css) => css.includes('text-align: center !important;') && css.includes('min-width: calc(100cqw')));
+    const codeOpts = drawnWrapOn.markup.get('inlineCode') ?? [];
+    assert.equal(codeOpts.length, 1);
+    assert.equal(htmlDocText.slice(htmlEditor.document.offsetAt(codeOpts[0].range.start), htmlEditor.document.offsetAt(codeOpts[0].range.end)), '`tick`');
+    assert.equal((drawnWrapOn.markup.get('lineBreak') ?? []).length, 1);
+    assert.ok([...drawnWrapOn.sized.keys()].some((css) => css.includes('font-size: 2em;')));
+
+    configStore.set('editor', { fontSize: 12, lineHeight: 18, tabSize: 4, wordWrap: 'wordWrapColumn' });
+    const drawnWrapCol = drawMarkup({
+        document: htmlEditor.document as never,
+        markups: collectMarkup(htmlDocText),
+        selections: [],
+        settled: [],
+        lines: allLines,
+        targetLines: allLines,
+        renderers: { hasImageZones: () => true },
+    });
+    assert.equal([...drawnWrapCol.sized.keys()].some((css) => css.includes('text-align: center')), false);
+
+    configStore.set('editor', { fontSize: 12, lineHeight: 18, tabSize: 4, wordWrap: 'off' });
+    const drawnWrapOff = drawMarkup({
+        document: htmlEditor.document as never,
+        markups: collectMarkup(htmlDocText),
+        selections: [],
+        settled: [],
+        lines: allLines,
+        targetLines: allLines,
+        renderers: { hasImageZones: () => true },
+    });
+    assert.equal([...drawnWrapOff.sized.keys()].some((css) => css.includes('text-align: center')), false);
+
+    // measureBlankSpace splits blank lines cleanly between wrapped HTML images and scans below multi-line <img> tags.
+    const wrappedHtmlImgs = ['<p align="center"><img src="a.png"></p>', '', '<a href="https://x.com"><img src="b.png"></a>'];
+    const wrappedDoc = { lineCount: wrappedHtmlImgs.length, lineAt: (line: number) => ({ text: wrappedHtmlImgs[line] }) };
+    assert.equal(measureBlankSpace(0, wrappedDoc).below, 0.5);
+    assert.equal(measureBlankSpace(2, wrappedDoc).above, 0.5);
+
+    const multiLineImg = ['<img', '  src="a.png"', '/>', '', '', 'Next paragraph'];
+    const multiDoc = { lineCount: multiLineImg.length, lineAt: (line: number) => ({ text: multiLineImg[line] }) };
+    assert.deepEqual(measureBlankSpace(0, multiDoc, 2), { above: 0, below: 2 });
+
+    // Fallback image mode (!hasImageZones): container queries live on slot 1 (drawing.sized), alignment positions boxes without background-size auto cropping, and widthPercent uses cqw units.
+    configStore.set('editor', { fontSize: 12, lineHeight: 18, tabSize: 4, wordWrap: 'on' });
+    const fallbackText = [
+        '<p align="center"><img src="known.png" width="350" height="200"></p>',
+        '',
+        '<p align="right"><img src="unknown.png" width="50%"></p>',
+        '',
+        '<img',
+        '  src="unknown.png"',
+        '  width="40%"',
+        '/>',
+    ].join('\n');
+    const fallbackEditor = createMockEditor(MockUri.file('/notes/fallback.md'), fallbackText);
+    const fallbackLines = { from: 0, to: fallbackEditor.document.lineCount - 1 };
+    const drawnFallback = drawMarkup({
+        document: fallbackEditor.document as never,
+        markups: collectMarkup(fallbackText),
+        selections: [],
+        settled: [],
+        lines: fallbackLines,
+        targetLines: fallbackLines,
+        renderers: {
+            hasImageZones: () => false,
+            locateImage: (_doc, address) => ({
+                uri: `file:///notes/${address}`,
+                cssAddress: `file:///notes/${address}`,
+                iconUri: MockUri.file(`/notes/${address}`) as unknown as never,
+                size: address === 'known.png' ? { width: 786, height: 496 } : undefined,
+                revision: 0,
+            }),
+        },
+    });
+    const fallbackInlineCss = (drawnFallback.markup.get('imageBlock') ?? [])
+        .map((opt) => (opt.renderOptions?.before as { textDecoration?: string } | undefined)?.textDecoration ?? '')
+        .filter(Boolean);
+    const fallbackOverlayCss = [...drawnFallback.backgrounds.keys()];
+    assert.equal(fallbackInlineCss.length, 3);
+    // Container queries are registered on drawing.sized (slot 1), never nested inside ::before.
+    assert.ok([...drawnFallback.sized.keys()].some((css) => css.includes('.view-lines:has(&)')));
+    assert.equal(fallbackInlineCss.some((css) => css.includes('.view-lines:has(&)')), false);
+    // Neither inline nor overlay rules use background-size auto cropping, raw % caps, or padding-right hacks.
+    for (const css of [...fallbackInlineCss, ...fallbackOverlayCss]) {
+        assert.equal(css.includes('background-size:'), false, css);
+        assert.equal(css.includes('padding-right: 16px'), false, css);
+        assert.equal(/max-width:[^;]*%/.test(css), false, css);
+    }
+    // Centered and right-aligned images position the box within availWidth using cqw, and widthPercent uses cqw multiplication.
+    assert.ok(fallbackInlineCss[0].includes('calc((calc(100cqw - 16px) - min('));
+    assert.ok(fallbackInlineCss[1].includes('calc((100cqw - 16px) * 0.5)'));
+    assert.ok(fallbackInlineCss[2].includes('calc((100cqw - 16px) * 0.4)'));
+    assert.ok(fallbackOverlayCss.some((css) => css.includes('width: min(calc(100cqw - 16px), 316px) !important;') && css.includes('left: calc((calc(100cqw - 16px) - min(calc(100cqw - 16px), 316px)) / 2) !important;')));
+    assert.ok(fallbackOverlayCss.some((css) => css.includes('calc((100cqw - 16px) * 0.5)') && css.includes('left: calc(calc(100cqw - 16px) - ')));
+    assert.ok(fallbackOverlayCss.some((css) => css.includes('max-width: calc((100cqw - 16px) * 0.4) !important;')));
 });
