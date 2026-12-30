@@ -149,3 +149,238 @@ test('marks each line of a quote once, and a rule inside of it', () => {
 test('draws a picture behind the box of a list item', () => {
     assert.deepEqual(read('- [ ] ![pic](a.png)\n1. ![pic](b.png)\n\nText ![pic](c.png)', 'imageBlock'), ['![pic](a.png)', '![pic](b.png)']);
 });
+
+test('renders HTML centered images, links, standalone images, and inline italic blocks', () => {
+    const readmeTop = [
+        '<p align="center">',
+        '  <img src="images/lld_repo_logo.png" width="350" height="200">',
+        '</p>',
+        '<p align="center">',
+        '  <a href="https://blog.algomaster.io/">Join Free Newsletter</a>',
+        '</p>',
+        '',
+        '<img src="images/interview_template.png" width="350" height="250">',
+        '',
+        '<p align="center">',
+        '  <i>If you find this resource helpful, please give it a star!</i>',
+        '</p>',
+    ].join('\n');
+
+    const markups = collectMarkup(readmeTop);
+    const blocks = markups.filter(({ kind }) => kind === 'imageBlock');
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0].address, 'images/lld_repo_logo.png');
+    assert.deepEqual(blocks[0].imageHint, { width: 350, height: 200, align: 'center' });
+    assert.equal(blocks[1].address, 'images/interview_template.png');
+    assert.deepEqual(blocks[1].imageHint, { width: 350, height: 250 });
+
+    const links = markups.filter(({ kind }) => kind === 'link');
+    assert.equal(links.length, 1);
+    assert.equal(readmeTop.slice(links[0].from, links[0].to), 'Join Free Newsletter');
+    assert.equal(links[0].address, 'https://blog.algomaster.io/');
+    assert.equal(links[0].isHtml, true);
+
+    assert.deepEqual(read(readmeTop, 'emphasis'), ['If you find this resource helpful, please give it a star!']);
+    assert.deepEqual(read(readmeTop, 'alignCenter'), ['Join Free Newsletter', 'If you find this resource helpful, please give it a star!']);
+    // Hiding markup leaves only the visible link text, italic text, and blank lines (no raw HTML tags or leading indent).
+    assert.equal(
+        hideMarkup(readmeTop).replaceAll('\n', '|'),
+        '|<img src="images/lld_repo_logo.png" width="350" height="200">|||Join Free Newsletter|||<img src="images/interview_template.png" width="350" height="250">|||If you find this resource helpful, please give it a star!|',
+    );
+});
+
+test('supports multi-block alignment containers, right alignment, style text-align, and align overrides', () => {
+    const text = [
+        '<div align="center">',
+        '',
+        '# Centered Title',
+        '',
+        '![pic](a.png)',
+        '',
+        '<p align="left">Left override</p>',
+        '',
+        '</div>',
+        '',
+        '<center>Always centered</center>',
+        '',
+        '<p style="color: red; text-align: right;">Right text</p>',
+    ].join('\n');
+
+    const markups = collectMarkup(text);
+    const mdImg = markups.find(({ kind }) => kind === 'imageBlock');
+    assert.equal(mdImg?.address, 'a.png');
+    assert.deepEqual(mdImg?.imageHint, { align: 'center' });
+    assert.deepEqual(read(text, 'alignCenter'), ['# Centered Title', 'Always centered']);
+    assert.deepEqual(read(text, 'alignRight'), ['Right text']);
+    // Multi-block <div align="center"> has no source on alignCenter so editing the heading keeps it centered.
+    const headingAlign = markups.find(({ kind, from, to }) => kind === 'alignCenter' && text.slice(from, to) === '# Centered Title');
+    assert.equal(headingAlign?.source, undefined);
+    // Single-block <center> keeps source on alignCenter so cursor reveals raw HTML cleanly.
+    const singleAlign = markups.find(({ kind, from, to }) => kind === 'alignCenter' && text.slice(from, to) === 'Always centered');
+    assert.ok(singleAlign?.source);
+});
+
+test('supports HTML headings, inline formatting, links wrapping images, picture, figure, details, hr, and br', () => {
+    const text = [
+        '<h1 align="center">Big Title</h1>',
+        'A <b>bold</b> <strong>strong</strong> <i>it</i> <em>em</em> <u>un</u> <ins>in</ins> <s>s</s> <del>d</del> <code>c</code> <mark>m</mark> H<sub>2</sub>O x<sup>2</sup> <kbd>Cmd</kbd>.',
+        '<a href="https://example.com"><img src="logo.png" width="50%"></a>',
+        '<p align="center"><a href="https://ci.example.com"><img src="ci.svg" alt="Build"></a> <a href="https://mit.example.com"><img src="mit.svg" alt="MIT"></a></p>',
+        '<picture>\n  <source media="(prefers-color-scheme: dark)" srcset="dark.png">\n  <img src="light.png" width="300">\n</picture>',
+        '<figure>\n  <img src="fig.png">\n  <figcaption>Figure caption</figcaption>\n</figure>',
+        '<details>\n  <summary>Click me</summary>\n\n  Body text\n</details>',
+        '<hr>',
+        'Line one<br>\nLine two<br>mid break',
+        '<a id="top"></a>',
+    ].join('\n\n');
+
+    const markups = collectMarkup(text);
+    assert.deepEqual(read(text, 'heading1'), ['Big Title']);
+    const hiddenSpans = markups.filter(({ kind }) => kind === 'hidden');
+    assert.deepEqual(
+        markups
+            .filter(({ kind }) => kind === 'alignCenter')
+            .map(({ from, to }) => [...text.slice(from, to)].filter((_ch, idx) => !hiddenSpans.some((h) => h.from <= from + idx && from + idx < h.to)).join('')),
+        ['Big Title', 'Build MIT'],
+    );
+    assert.deepEqual(read(text, 'strong'), ['bold', 'strong', 'Click me']);
+    assert.deepEqual(read(text, 'emphasis'), ['it', 'em', 'Figure caption']);
+    assert.deepEqual(read(text, 'underline'), ['un', 'in']);
+    assert.deepEqual(read(text, 'strikethrough'), ['s', 'd']);
+    assert.deepEqual(read(text, 'inlineCode'), ['c']);
+    assert.deepEqual(read(text, 'highlight'), ['m']);
+    assert.deepEqual(read(text, 'subscript'), ['2']);
+    assert.deepEqual(read(text, 'superscript'), ['2']);
+    assert.deepEqual(read(text, 'keyboard'), ['Cmd']);
+    assert.deepEqual(read(text, 'summaryMark'), ['']);
+    assert.deepEqual(read(text, 'rule'), ['<hr>']);
+    assert.deepEqual(read(text, 'lineBreak'), ['<br>']);
+
+    const blocks = markups.filter(({ kind }) => kind === 'imageBlock');
+    assert.deepEqual(blocks.map(({ address, imageHint }) => [address, imageHint]), [
+        ['logo.png', { widthPercent: 50 }],
+        ['light.png', { width: 300 }],
+        ['fig.png', undefined],
+    ]);
+    // Badge row with two <img> tags on one line stays inline image with exposed alt text and outer <a href>.
+    const inlineImgs = markups.filter(({ kind }) => kind === 'image');
+    assert.equal(inlineImgs.length, 2);
+    assert.equal(text.slice(inlineImgs[0].iconAt!, inlineImgs[0].iconTo!), 'Build');
+    assert.equal(text.slice(inlineImgs[1].iconAt!, inlineImgs[1].iconTo!), 'MIT');
+    const htmlLinks = markups.filter(({ kind }) => kind === 'link');
+    assert.deepEqual(htmlLinks.map(({ from, to, address }) => [text.slice(from, to), address]), [
+        ['Build', 'https://ci.example.com'],
+        ['MIT', 'https://mit.example.com'],
+    ]);
+    // Empty <a id="top"></a> is hidden.
+    assert.equal(hideMarkup('<a id="top"></a>'), '');
+});
+
+test('handles HTML safely: ignores comments, generics, unclosed tags, opaque containers, class divs, and code/math', () => {
+    const safeCases = [
+        'Use `<b>code</b>` and $a < b > c$ and vector<int> here',
+        '<!-- <img src="old.png"> <b>commented</b> -->',
+        '<b>unclosed bold\n\n<b>closed</b>',
+        '<p align="center">\n  unclosed paragraph',
+        '<pre><code><b>raw</b></code></pre>',
+        '<script>const x = "<b>hi</b>";</script>',
+        '<style>p { color: red; }</style>',
+        '<svg><a href="https://x.com">svg</a></svg>',
+        '<table><tr><td><b>cell</b></td></tr></table>',
+        '<div class="design-doc">\n<p class="lead">Keep class wrappers</p>\n</div>',
+    ];
+
+    assert.equal(hideMarkup(safeCases[0]), 'Use <b>code</b> and  and vector<int> here');
+    assert.equal(read(safeCases[1], 'imageBlock').length, 0);
+    assert.equal(read(safeCases[1], 'strong').length, 0);
+    assert.deepEqual(read(safeCases[2], 'strong'), ['closed']);
+    assert.equal(read(safeCases[3], 'alignCenter').length, 0);
+    assert.equal(read(safeCases[3], 'hidden').length, 0);
+    for (const opaque of safeCases.slice(4, 9)) {
+        assert.equal(read(opaque, 'strong').length, 0, opaque);
+        assert.equal(read(opaque, 'link').length, 0, opaque);
+        assert.equal(read(opaque, 'hidden').length, 0, opaque);
+    }
+    assert.equal(read(safeCases[9], 'hidden').length, 0);
+
+    // Deeply nested tags (> 64) never throw or overflow the stack.
+    const deep = `${'<div>'.repeat(120)}hello${'</div>'.repeat(120)}`;
+    assert.doesNotThrow(() => collectMarkup(deep));
+
+    // Windows line endings and quoted HTML blocks work cleanly.
+    const crlf = '<p align="center">\r\n  <i>Windows</i>\r\n</p>';
+    assert.deepEqual(read(crlf, 'emphasis'), ['Windows']);
+    assert.deepEqual(read(crlf, 'alignCenter'), ['Windows']);
+
+    const quoted = '> <p align="center">\n>   <i>Quoted</i>\n> </p>';
+    assert.deepEqual(read(quoted, 'emphasis'), ['Quoted']);
+    assert.ok(read(quoted, 'quoteText').some((part) => part.includes('Quoted')));
+});
+
+test('renders inline HTML tags inside Markdown table cells', () => {
+    const text = '| <a href="https://x.com">Link</a> | <b>Bold</b> | <img src="a.png" width="20"> |\n| - | - | - |\n| <i>it</i> | <code>x</code> | a<br>b |';
+    const table = collectMarkup(text).find(({ kind }) => kind === 'tableRow')?.table;
+    assert.ok(table);
+    assert.deepEqual(table.rows[0].cells[0].inside.map(({ kind }) => kind), ['hidden', 'hidden', 'link']);
+    assert.deepEqual(table.rows[0].cells[1].inside.map(({ kind }) => kind), ['hidden', 'hidden', 'strong']);
+    assert.deepEqual(table.rows[0].cells[2].inside.map(({ kind }) => kind), ['hidden', 'image']);
+    assert.deepEqual(table.rows[1].cells[0].inside.map(({ kind }) => kind), ['hidden', 'hidden', 'emphasis']);
+    assert.deepEqual(table.rows[1].cells[1].inside.map(({ kind }) => kind), ['hidden', 'hidden', 'inlineCode']);
+    assert.deepEqual(table.rows[1].cells[2].inside.map(({ kind }) => kind), ['lineBreak']);
+
+    // HTML headings inside table cells must not leak top-level heading or alignment markups.
+    const tableWithHeading = '| <h1>Title</h1> | <h2 align="center">Sub</h2> |\n| - | - |\n| a | b |';
+    const headingMarkups = collectMarkup(tableWithHeading);
+    assert.equal(headingMarkups.some(({ kind }) => kind.startsWith('heading') || kind === 'alignCenter'), false);
+    const headingTable = headingMarkups.find(({ kind }) => kind === 'tableRow')?.table;
+    assert.equal(headingTable?.rows[0].cells[1].inside.some(({ kind }) => kind === 'alignCenter'), false);
+});
+
+test('handles HTML edge cases: nested class divs, unclosed opaque tags, quoted HTML alignment/opaque, tiny percentages, and large docs', () => {
+    // Nested <div class="inner"> must not steal the closing </div> of outer <div align="center">.
+    const nestedClassDiv = '<div align="center">\n<div class="inner">\nhello\n</div>\nworld\n</div>';
+    assert.deepEqual(read(nestedClassDiv, 'alignCenter'), ['<div class="inner">', 'hello', '</div>', 'world']);
+    assert.deepEqual(read(nestedClassDiv, 'hidden'), ['<div align="center">', '</div>']);
+    // Outer </div> is the last one, not the inner </div>.
+    const hiddenDivs = collectMarkup(nestedClassDiv).filter(({ kind }) => kind === 'hidden');
+    assert.equal(hiddenDivs[1].to, nestedClassDiv.length);
+
+    // Unclosed <table> above a later closed <table>...</table> must not suppress HTML in the rest of the document.
+    const unclosedOpaque = '<table>\n\n<b>one</b>\n\n<table><tr><td>x</td></tr></table>\n\n<b>rest</b>';
+    assert.deepEqual(read(unclosedOpaque, 'strong'), ['rest']);
+
+    // Literal "<!--" inside <script> must not swallow </script> and suppress later HTML.
+    const commentInScript = '<script>\nconst s = "<!--";\n</script>\n\n<b>between</b>\n\n<script>1</script>';
+    assert.deepEqual(read(commentInScript, 'strong'), ['between']);
+
+    // Quoted <script> containing "<!--" followed by another quoted line must close at </script> and not swallow later HTML.
+    const quotedScript = '> <script>\n> const s = "<!--";\n> </script>\n> <b>after</b>\n\n<script>1</script>';
+    assert.deepEqual(read(quotedScript, 'strong'), ['after']);
+
+    // Quoted aligned HTML blocks must not emit alignCenter on quote bars or lazy continuation lines, and sibling opaque/class HTML in the same block must not get quoteText.
+    const quotedAligned = '> <p align="center">\n>   <img src="a.png">\n> </p>\n>\n> <p align="center">\n>   <i>Quoted</i>\n> </p>';
+    assert.equal(read(quotedAligned, 'alignCenter').length, 0);
+    assert.deepEqual(read(quotedAligned, 'emphasis'), ['Quoted']);
+    const centeredLazyQuote = '<div align="center">\n\n> quoted line\nlazy continuation\n\n</div>';
+    assert.equal(read(centeredLazyQuote, 'alignCenter').length, 0);
+    const quotedMixed = '> <p>hi</p>\n> <pre><code>raw-pre</code></pre>\n> <div class="design-doc">\n>   <b>bold</b>\n> </div>';
+    const mixedQuoteText = read(quotedMixed, 'quoteText').join(' ');
+    assert.ok(mixedQuoteText.includes('hi'));
+    assert.ok(mixedQuoteText.includes('bold'));
+    assert.equal(mixedQuoteText.includes('raw-pre'), false);
+    assert.equal(mixedQuoteText.includes('design-doc'), false);
+    const quotedNestedOpaque = '> <div>\n> <table>\n> unclosed\n\n> <table><tr><td>ok-inside-table</td></tr></table>\n> </div>';
+    assert.equal(read(quotedNestedOpaque, 'quoteText').join(' ').includes('ok-inside-table'), false);
+
+    // Sub-0.05% width rounds to 0 and is ignored rather than emitting widthPercent: 0.
+    const tinyPct = '<img src="a.png" width="0.04%">';
+    assert.equal(collectMarkup(tinyPct).find(({ kind }) => kind === 'imageBlock')?.imageHint, undefined);
+
+    // Large badge-heavy HTML document emits every inline image and link cleanly.
+    const manyBadges = '<p align="center">' + '<a href="https://x.com"><img src="a.png" alt="B"></a> '.repeat(2_000) + '</p>';
+    const badgeMarkups = collectMarkup(manyBadges);
+    assert.equal(badgeMarkups.filter(({ kind }) => kind === 'image').length, 2_000);
+    assert.equal(badgeMarkups.filter(({ kind }) => kind === 'link').length, 2_000);
+    assert.equal(badgeMarkups.filter(({ kind }) => kind === 'imageBlock').length, 0);
+    assert.equal(badgeMarkups.filter(({ kind }) => kind === 'alignCenter').length, 1);
+});

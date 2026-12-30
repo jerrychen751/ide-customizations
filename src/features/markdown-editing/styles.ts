@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import type { Formula } from './formula.ts';
 import type { HeadingKind, MarkupKind } from './markup.ts';
 
-export type StyledMarkupKind = Exclude<MarkupKind, HeadingKind | 'tableRow' | 'lineBreak'>;
+export type StyledMarkupKind = Exclude<MarkupKind, HeadingKind | 'tableRow' | 'alignCenter' | 'alignRight'>;
 
 // The TeX fonts have smaller letters than the fonts people use for code.
 export const FORMULA_SCALE = 1.2;
@@ -53,9 +53,21 @@ const STYLES: Record<StyledMarkupKind, vscode.DecorationRenderOptions> = {
     strong: styleFont({ isBold: true }),
     emphasis: styleFont({ isItalic: true }),
     strikethrough: { textDecoration: 'line-through' },
+    highlight: {
+        borderRadius: '2px',
+        dark: { backgroundColor: 'color-mix(in srgb, #e5c07b 28%, transparent)' },
+        light: { backgroundColor: 'color-mix(in srgb, #f5c518 35%, transparent)' },
+    },
+    subscript: { letterSpacing: '0px', ...injectCss('font-size: 0.75em; position: relative; top: 0.25em;') },
+    superscript: { letterSpacing: '0px', ...injectCss('font-size: 0.75em; position: relative; top: -0.35em;') },
+    // Keep background, border, radius, and padding on the inline span together so slot 0 (.cdr) does not draw a mismatched backdrop.
+    keyboard: { letterSpacing: '0px', ...injectCss(`background: ${CODE_BACKGROUND}; border: 1px solid color-mix(in srgb, var(--vscode-editor-foreground) 30%, transparent); border-radius: 3px; padding: 0 3px; box-sizing: border-box; line-height: 1.25;`) },
+    summaryMark: { before: { contentText: '▾\u00a0', color: MUTED } },
+    lineBreak: { before: { contentText: '↵', color: MUTED } },
     inlineCode: { backgroundColor: CODE_BACKGROUND, borderRadius: '3px' },
-    // Of two styles for the same text, the one further up here counts, and a link in a task that is done looks done.
+    // Of two styles for the same text, the one further up here counts, and a link or underline in a task that is done looks done.
     doneTaskText: { textDecoration: 'line-through', color: MUTED },
+    underline: { textDecoration: 'underline; text-underline-position: auto !important; text-underline-offset: 0.2em !important' },
     link: { color: new vscode.ThemeColor('textLink.foreground'), textDecoration: 'underline; text-underline-position: auto !important; text-underline-offset: 0.2em !important' },
     // The lines at the top and bottom keep two blocks apart when the cursor is between them, because the highlight of the cursor's line can look much like the background of a block.
     codeBlock: { isWholeLine: true, backgroundColor: CODE_BACKGROUND },

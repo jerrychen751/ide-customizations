@@ -1,5 +1,8 @@
 import type { SyntaxNode } from '@lezer/common';
+import { collectHtmlMarkup, type HtmlRegion, type ImageHint } from './html.ts';
 import { markdownParser } from './syntax.ts';
+
+export type { ImageHint };
 
 export interface Span {
     from: number;
@@ -23,6 +26,14 @@ export type MarkupKind =
     | 'strong'
     | 'emphasis'
     | 'strikethrough'
+    | 'underline'
+    | 'highlight'
+    | 'subscript'
+    | 'superscript'
+    | 'keyboard'
+    | 'summaryMark'
+    | 'alignCenter'
+    | 'alignRight'
     | 'inlineCode'
     | 'link'
     | 'codeBlock'
@@ -86,8 +97,14 @@ export interface Markup extends Span {
     tex?: string;
     code?: CodeBlock;
     isDisplayMath?: boolean;
-    // Where an image is, as the file says it.
+    // Where an image or HTML link points, as the file says it.
     address?: string;
+    imageHint?: ImageHint;
+    isHtml?: boolean;
+    isSetext?: boolean;
+    // For inline HTML images with exposed alt text, where the icon and hover attach.
+    iconAt?: number;
+    iconTo?: number;
     isRaised?: boolean;
     table?: Table;
 }
@@ -97,9 +114,27 @@ export function collectMarkup(source: string): Markup[] {
     const text = source.replaceAll('\r\n', ' \n').replace(/^([ \t>]*[:|-][ \t:|-]*)\|([ \t]+)$/gm, '$1$2|');
     const found: Markup[] = [];
     const tables: Table[] = [];
-    let table: { inside: Markup[] } | undefined;
+    const quoteSpans: Span[] = [];
+    const htmlRegions: HtmlRegion[] = [];
+    const inlineScopeIds = new Map<string, number>();
+    let nextBlockId = 1;
+    let table: { inside: Markup[]; htmlRegions: HtmlRegion[] } | undefined;
     let quoteEnd = 0;
     let quoteLine: Markup | undefined;
+
+    const resolveInlineBlockId = (node: SyntaxNode): number => {
+        let parent = node.parent;
+        while (parent && !/^(?:Paragraph|TableCell|ATXHeading\d|SetextHeading\d|Blockquote|ListItem|Document)$/.test(parent.name)) {
+            parent = parent.parent;
+        }
+        const key = parent ? `${parent.from}:${parent.to}` : `${node.from}:${node.to}`;
+        let id = inlineScopeIds.get(key);
+        if (id === undefined) {
+            id = nextBlockId++;
+            inlineScopeIds.set(key, id);
+        }
+        return id;
+    };
 
     const add = (kind: MarkupKind, { from, to }: Span, extra?: Partial<Markup>) => {
         if (from > to) return;
@@ -137,7 +172,10 @@ export function collectMarkup(source: string): Markup[] {
                 const isUnderlined = name.startsWith('Setext');
                 // One or two dashes below a paragraph already make it a heading, but the user who types them may be starting a list.
                 const underline = isUnderlined ? node.getChild('HeaderMark') : null;
-                add(`heading${level}` as HeadingKind, node, underline && underline.to - underline.from < 3 ? { source: findLine(text, underline.from) } : {});
+                add(`heading${level}` as HeadingKind, node, {
+                    ...(isUnderlined ? { isSetext: true } : {}),
+                    ...(underline && underline.to - underline.from < 3 ? { source: findLine(text, underline.from) } : {}),
+                });
                 for (const mark of node.getChildren('HeaderMark')) {
                     const isOpening = mark.from === from && !isUnderlined;
                     const isClosing = !isOpening && !isUnderlined;
@@ -149,7 +187,7 @@ export function collectMarkup(source: string): Markup[] {
                 case 'Table': {
                     // A table draws the bar of its quote itself.
                     if (quoteLine && quoteLine.to > from) found.splice(found.lastIndexOf(quoteLine), 1);
-                    table = { inside: [] };
+                    table = { inside: [], htmlRegions: [] };
                     return;
                 }
                 case 'StrongEmphasis':
@@ -184,9 +222,31 @@ export function collectMarkup(source: string): Markup[] {
                     });
                     return;
                 }
-                case 'HTMLTag':
-                    if (table && /^<br\s*\/?>$/i.test(text.slice(from, to))) add('lineBreak', node);
+                case 'HTMLBlock':
+                    if (!table) {
+                        htmlRegions.push({
+                            from,
+                            to,
+                            isBlock: true,
+                            isInTable: false,
+                            isInQuote: from < quoteEnd,
+                            blockId: nextBlockId++,
+                        });
+                    }
                     return;
+                case 'HTMLTag': {
+                    const region: HtmlRegion = {
+                        from,
+                        to,
+                        isBlock: false,
+                        isInTable: Boolean(table),
+                        isInQuote: from < quoteEnd,
+                        blockId: resolveInlineBlockId(node),
+                    };
+                    if (table) table.htmlRegions.push(region);
+                    else htmlRegions.push(region);
+                    return;
+                }
                 case 'FencedCode':
                     return addFencedCode(node);
                 case 'CodeBlock':
@@ -197,6 +257,7 @@ export function collectMarkup(source: string): Markup[] {
                 case 'Blockquote':
                     if (from < quoteEnd) return;
                     quoteEnd = to;
+                    quoteSpans.push({ from, to });
                     return addQuoteText(node);
                 case 'QuoteMark': {
                     const line = findLine(text, from);
@@ -214,11 +275,17 @@ export function collectMarkup(source: string): Markup[] {
         },
         leave({ name, node }) {
             if (name !== 'Table') return;
-            const { inside } = table!;
+            const { inside, htmlRegions: tableHtmlRegions } = table!;
+            if (tableHtmlRegions.length > 0) {
+                collectHtmlMarkup(text, tableHtmlRegions, [], [], add);
+            }
             table = undefined;
             addTable(node, inside);
         },
     });
+    if (htmlRegions.length > 0) {
+        collectHtmlMarkup(text, htmlRegions, quoteSpans, found, add);
+    }
     tablesByMarkup.set(found, tables);
     return found;
 
