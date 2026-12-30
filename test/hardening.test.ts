@@ -59,17 +59,24 @@ class MockRange {
 class MockUri {
     scheme: string;
     path: string;
+    fragment: string;
     private raw: string;
-    constructor(raw: string, scheme = 'file', path = raw) {
+    constructor(raw: string, scheme = 'file', path = raw, fragment = '') {
         this.raw = raw;
         this.scheme = scheme;
         this.path = path;
+        this.fragment = fragment;
     }
     get fsPath(): string {
         return this.path;
     }
     toString(): string {
         return this.raw;
+    }
+    with(change: { fragment?: string }): MockUri {
+        const nextFragment = change.fragment ?? this.fragment;
+        const base = this.raw.split('#', 1)[0];
+        return new MockUri(nextFragment ? `${base}#${nextFragment}` : base, this.scheme, this.path, nextFragment);
     }
     static file(filePath: string): MockUri {
         return new MockUri(`file://${filePath}`, 'file', filePath);
@@ -127,6 +134,7 @@ let activeTextEditor: unknown;
 let activeNotebookEditor: unknown;
 let activeColorTheme = { kind: 2 };
 let envLogLevel = 3;
+let workspaceIsTrusted = true;
 let nextDecorationKey = 'decor';
 let registeredLinkProvider: { provideDocumentLinks: (doc: unknown, token: { isCancellationRequested: boolean }) => Promise<MockDocumentLink[]> } | undefined;
 
@@ -210,6 +218,13 @@ const vscodeMock = {
         },
     },
     workspace: {
+        get isTrusted() {
+            return workspaceIsTrusted;
+        },
+        getWorkspaceFolder(uri: MockUri) {
+            const dir = uri.path.slice(0, uri.path.lastIndexOf('/')) || '/';
+            return { uri: MockUri.file(dir) };
+        },
         getConfiguration(section?: string) {
             const values = configStore.get(section ?? '') ?? {};
             return {
@@ -276,6 +291,7 @@ function resetMockState() {
     activeNotebookEditor = undefined;
     activeColorTheme = { kind: 2 };
     envLogLevel = 3;
+    workspaceIsTrusted = true;
     nextDecorationKey = 'decor';
     registeredLinkProvider = undefined;
     onDidChangeConfiguration.clear();
@@ -564,6 +580,84 @@ test('links registerLinkText tolerates undefined link provider results and respe
         const cancelledMid = await registeredLinkProvider.provideDocumentLinks(doc, token);
         assert.deepEqual(cancelledMid, []);
     } finally {
+        disposable.dispose();
+    }
+});
+
+test('links registerLinkText resolves HTML links, prefers outer href over nested img src, and blocks unsafe schemes', async () => {
+    resetMockState();
+    const text = [
+        'Badge: <a href="https://target.example.com"><img src="https://img.example.com/badge.png" alt="CI"></a>',
+        '<a href="parking_lot.py">Parking Lot</a>',
+        '<a href="#start-here">Start</a>',
+        '<a href="javascript:alert(1)">BadJS</a>',
+        '<a href="data:text/html,hi">BadData</a>',
+        '<a href="file:///etc/passwd">BadFile</a>',
+        '<a href="C%3A/Windows/win.ini">BadDrive</a>',
+        '<a href="%5C%5Cserver%5Cshare">BadUnc</a>',
+        '<a href="/\\server\\share">BadMixedUnc1</a>',
+        '<a href="\\/server/share">BadMixedUnc2</a>',
+        '<a href="%2F%5Cserver%5Cshare">BadEncodedMixedUnc</a>',
+        '<a href="foo%00bar.md">BadNull</a>',
+        '<a href="#bad%0afrag">BadFrag</a>',
+        '<a href="/../../etc/passwd">BadRootTraversal</a>',
+        '<a href="../outside.md">ParentOutside</a>',
+    ].join('\n');
+    const lines = text.split('\n');
+    const offsets: number[] = [];
+    let offset = 0;
+    for (const line of lines) {
+        offsets.push(offset);
+        offset += line.length + 1;
+    }
+    const doc = {
+        uri: MockUri.file('/repo/lld/README.md'),
+        getText: () => text,
+        offsetAt: (pos: MockPosition) => offsets[pos.line] + pos.character,
+        positionAt: (pos: number) => {
+            let line = 0;
+            while (line + 1 < offsets.length && offsets[line + 1] <= pos) line++;
+            return new MockPosition(line, pos - offsets[line]);
+        },
+    };
+    // Simulate VS Code returning both the outer href URL and the inner img src URL on line 0.
+    commandHandlers.set('vscode.executeLinkProvider', () => [
+        new MockDocumentLink(new MockRange(0, 16, 0, 42), MockUri.parse('https://target.example.com')),
+        new MockDocumentLink(new MockRange(0, 54, 0, 87), MockUri.parse('https://img.example.com/badge.png')),
+    ]);
+    const disposable = registerLinkText(() => collectMarkup(text));
+    try {
+        assert.ok(registeredLinkProvider);
+        const resolved = await registeredLinkProvider.provideDocumentLinks(doc, { isCancellationRequested: false });
+        assert.deepEqual(
+            resolved.map((link) => [
+                text.slice(doc.offsetAt(link.range.start), doc.offsetAt(link.range.end)),
+                link.target?.toString(),
+            ]),
+            [
+                ['CI', 'https://target.example.com'],
+                ['Parking Lot', 'file:///repo/lld/parking_lot.py'],
+                ['Start', 'file:///repo/lld/README.md#start-here'],
+                ['ParentOutside', 'file:///repo/outside.md'],
+            ],
+        );
+
+        // In untrusted workspaces, parent traversal escaping the workspace root is blocked while in-root links remain active.
+        workspaceIsTrusted = false;
+        const untrusted = await registeredLinkProvider.provideDocumentLinks(doc, { isCancellationRequested: false });
+        assert.deepEqual(
+            untrusted.map((link) => [
+                text.slice(doc.offsetAt(link.range.start), doc.offsetAt(link.range.end)),
+                link.target?.toString(),
+            ]),
+            [
+                ['CI', 'https://target.example.com'],
+                ['Parking Lot', 'file:///repo/lld/parking_lot.py'],
+                ['Start', 'file:///repo/lld/README.md#start-here'],
+            ],
+        );
+    } finally {
+        workspaceIsTrusted = true;
         disposable.dispose();
     }
 });
